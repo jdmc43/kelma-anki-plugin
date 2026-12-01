@@ -12,7 +12,6 @@ import json
 import re
 import sys
 from concurrent.futures import Future
-from datetime import datetime
 from pathlib import Path
 
 from aqt import gui_hooks, mw
@@ -38,6 +37,7 @@ from aqt.qt import (
     pyqtSignal,
     QTableWidget,
     QTableWidgetItem,
+    QPlainTextEdit,
     QTextBrowser,
     QTimer,
     Qt,
@@ -47,7 +47,7 @@ from aqt.qt import (
 )
 from aqt.utils import tooltip, askUser
 
-from . import accounts, branding, config, consts, deckbadges, features, legacy_copies, paths, state, sync_server, updater
+from . import accounts, branding, config, consts, deckbadges, features, legacy_copies, paths, progress_log, state, sync_server, updater
 from .kelma_sync_v2 import kelma_queue
 
 _orig_sync = None
@@ -428,6 +428,7 @@ class V2LoginDialog(QDialog):
         self._client = client
         self.auth_out = None
         self.username_value = ""
+        self._signing_in = False
         self.client_label = "KelmaDesktop" if config.kelmasync_only() else "Anki plugin"
 
         self.change_server = False
@@ -554,17 +555,35 @@ class V2LoginDialog(QDialog):
         if not username or not password:
             self._show_error("Enter both your email and password.")
             return
+        if self._signing_in:
+            return
         self.error.hide()
         self.sign_in.setEnabled(False)
-        QApplication.processEvents()
-        try:
-            self.auth_out = self._client.login(username, password, self.client_label)
-        except Exception as err:  # noqa: BLE001
-            self.sign_in.setEnabled(True)
-            self._show_error(str(err))
-            return
-        self.username_value = username
-        self.accept()
+        self._signing_in = True
+        client, label = self._client, self.client_label
+
+        # The login request can take up to the client timeout; run it off the
+        # UI thread instead of blocking it (or pumping events re-entrantly).
+        def done(future: Future) -> None:
+            self._signing_in = False
+            try:
+                if not self.isVisible():
+                    return  # cancelled while the request was in flight
+                self.sign_in.setEnabled(True)
+            except RuntimeError:
+                return  # dialog already destroyed
+            try:
+                auth = future.result()
+            except Exception as err:  # noqa: BLE001
+                self._show_error(str(err))
+                return
+            self.auth_out = auth
+            self.username_value = username
+            self.accept()
+
+        mw.taskman.run_in_background(
+            lambda: client.login(username, password, label), done, uses_collection=False
+        )
 
 
 def _v2_client_or_login():
@@ -1402,43 +1421,78 @@ def _v2_forget_login() -> None:
 
 
 class V2SyncProgressDialog(QDialog):
-    _line = pyqtSignal(str)
+    """Live sync log. `progress()` may be called from any thread.
+
+    Lines are buffered and rendered in batches on a timer from the UI thread;
+    the slot never pumps the event loop, so a flood of progress lines cannot
+    re-enter it (which overflowed Anki's 1 MB main-thread stack on Windows).
+    """
+
+    FLUSH_INTERVAL_MS = 100
+    MAX_LOG_LINES = 5000
+
+    _wake = pyqtSignal()
     _done = pyqtSignal(str, bool)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("KelmaSync progress")
         self.resize(720, 420)
-        self._started = datetime.now()
+        self._buffer = progress_log.ProgressBuffer()
         layout = QVBoxLayout(self)
         self.status = QLabel("Starting sync…")
+        # Progress text can contain filenames with "<"; never parse it as HTML.
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.status)
-        self.log = QTextBrowser()
+        # Plain text is far cheaper to lay out than QTextBrowser's rich text,
+        # and the block cap keeps memory bounded on very large syncs.
+        self.log = QPlainTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setMaximumBlockCount(self.MAX_LOG_LINES)
         layout.addWidget(self.log)
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.setInterval(self.FLUSH_INTERVAL_MS)
+        self._flush_timer.timeout.connect(self._flush)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         self.close_btn = buttons.button(QDialogButtonBox.StandardButton.Close)
         # Closing only hides the details; the work carries on in the background.
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self._line.connect(self._append_line)
+        # Always queued: the wake-up only schedules a timer on the UI thread.
+        self._wake.connect(self._schedule_flush, Qt.ConnectionType.QueuedConnection)
         self._done.connect(self._finish)
 
     def progress(self, text: str) -> None:
-        self._line.emit(text)
+        # Thread-safe; at most one queued signal per flush, however many lines.
+        if self._buffer.push(text):
+            self._wake.emit()
 
     def complete(self, text: str, ok: bool = True) -> None:
         self._done.emit(text, ok)
 
-    def _append_line(self, text: str) -> None:
-        elapsed = (datetime.now() - self._started).total_seconds()
-        line = f"{elapsed:6.1f}s  {text}"
-        self.status.setText(text)
-        self.log.append(line)
-        QApplication.processEvents()
+    def _schedule_flush(self) -> None:
+        if not self._flush_timer.isActive():
+            self._flush_timer.start()
+
+    def _flush(self) -> None:
+        lines, dropped = self._buffer.drain()
+        if not lines and not dropped:
+            return
+        if lines:
+            self.status.setText(lines[-1][1])
+        self._append_plain(progress_log.format_lines(lines, dropped))
+
+    def _append_plain(self, lines: list[str]) -> None:
+        """Append lines in a single edit (follows the tail when at the bottom)."""
+        self.log.appendPlainText("\n".join(lines))
 
     def _finish(self, text: str, ok: bool) -> None:
+        self._flush_timer.stop()
+        self._flush()
         prefix = "✅" if ok else "⚠"
-        self._append_line(f"{prefix} {text}")
+        self.status.setText(f"{prefix} {text}")
+        self._append_plain(progress_log.format_lines([(self._buffer.elapsed(), f"{prefix} {text}")], 0))
         self.close_btn.setEnabled(True)
         # Refresh the deck browser so badges reflect the just-completed sync,
         # even if the progress dialog is still visible when the user closes it.
