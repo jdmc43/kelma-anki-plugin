@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 from . import consts
+from .kelma_sync_v2.portable_files import replace_with_retry
 
 # Files next to the collection (profile folder) and in its media folder that
 # only make sense for the server that produced them.
@@ -197,5 +198,5 @@ def _forget_badge_baseline(path: Path) -> bool:
     syncs.pop(consts.KELMA)
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(state), encoding="utf-8")
-    os.replace(temporary, path)
+    replace_with_retry(temporary, path)
     return True
