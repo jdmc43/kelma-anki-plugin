@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .portable_files import replace_with_retry
+
 CACHE_VERSION = 1
 FULL_REFRESH_SECONDS = 24 * 3600
 _FILENAME = "kelma_server_manifest.json.gz"
@@ -189,7 +191,7 @@ def save(col, client, manifest: dict[str, Any]) -> None:
             json.dumps(payload, separators=(",", ":")).encode("utf-8"), compresslevel=1
         )
         temporary.write_bytes(data)
-        os.replace(temporary, path)
+        replace_with_retry(temporary, path)
     except OSError:
         try:
             temporary.unlink()

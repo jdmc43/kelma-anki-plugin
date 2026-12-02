@@ -11,6 +11,7 @@ from typing import Any
 from aqt import mw
 
 from . import accounts, consts
+from .kelma_sync_v2.portable_files import replace_with_retry
 
 # The add-on's package/dir name (e.g. "kelma" or a numeric AnkiWeb id).
 ADDON = __name__.split(".")[0]
@@ -93,7 +94,7 @@ def _write_profile_account(values: dict[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
+        replace_with_retry(temporary, path)
     finally:
         try:
             os.unlink(temporary)
