@@ -16,13 +16,15 @@ import json
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from .portable_files import replace_with_retry
 
 CACHE_VERSION = 1
 FULL_REFRESH_SECONDS = 24 * 3600
-_FILENAME = "kelma_server_manifest.json.gz"
+FILENAME = "kelma_server_manifest.json.gz"
+_FILENAME = FILENAME
 
 _KEY_OF: dict[str, Callable[[dict[str, Any]], str]] = {
     "notes": lambda row: str(row.get("guid", "")),
@@ -129,6 +131,27 @@ def _load(col, client) -> dict[str, Any] | None:
     if not isinstance(manifest, dict) or not manifest.get("server_time"):
         return None
     return cached
+
+
+def last_synced(col_path: str, endpoint: str, token: str) -> dict[str, Any] | None:
+    """The server manifest saved by the last completed sync of this account.
+
+    Unlike the sync's own reuse, its age does not matter: it describes the
+    synced state until the next sync. None when there is none for this account.
+    """
+    path = Path(os.path.dirname(col_path)) / _FILENAME
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            cached = json.load(handle)
+    except (OSError, ValueError, EOFError):
+        return None
+    if not isinstance(cached, dict) or cached.get("version") != CACHE_VERSION:
+        return None
+    identity = _identity(SimpleNamespace(endpoint=str(endpoint or "").rstrip("/"), token=token))
+    if cached.get("endpoint") != identity["endpoint"] or cached.get("account") != identity["account"]:
+        return None
+    manifest = cached.get("manifest")
+    return manifest if isinstance(manifest, dict) and manifest.get("server_time") else None
 
 
 def fetch(col, client, *, progress=None) -> dict[str, Any]:
