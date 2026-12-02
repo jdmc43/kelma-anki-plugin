@@ -167,6 +167,54 @@ class MediaDownloadProtocolTest(unittest.TestCase):
         self.assertEqual(len(client.opened), 2)
         self.assertEqual(result.downloaded, 3)
 
+    def test_at_most_two_prepared_archives_wait_on_the_server(self) -> None:
+        client = PreparedClient()
+        live: set[str] = set()
+        peak = [0]
+        original_prepare = client.prepare_media_tar
+        original_delete = client.delete_prepared_media_tar
+
+        def prepare(filenames):
+            response = original_prepare(filenames)
+            with client.lock:
+                live.add(response["job_id"])
+                peak[0] = max(peak[0], len(live))
+            return response
+
+        def delete(job_id):
+            with client.lock:
+                live.discard(job_id)
+            original_delete(job_id)
+
+        client.prepare_media_tar = prepare
+        client.delete_prepared_media_tar = delete
+        entries = [{"filename": chr(97 + index) + "x", "size_bytes": 2, "modified_at": "v1"} for index in range(12)]
+        with tempfile.TemporaryDirectory() as root, patch.multiple(media_download, MIN_TAR_FILES=1, MAX_TAR_BYTES=2):
+            result = media_download.download_media(client, entries, Path(root) / "collection.media")
+
+        self.assertEqual(result.downloaded, 12)
+        self.assertEqual(len(client.prepared), 12)
+        self.assertLessEqual(peak[0], media_download.MAX_TAR_PREPARATIONS)
+        self.assertEqual(media_download.MAX_TAR_PREPARATIONS, 2)
+
+    def test_a_failed_preparation_stops_the_remaining_batches(self) -> None:
+        from kelma.kelma_sync_v2.client import V2Error
+
+        client = PreparedClient()
+        calls: list[str] = []
+
+        def prepare(filenames):
+            calls.append(filenames[0])
+            raise V2Error(403, "account suspended")
+
+        client.prepare_media_tar = prepare
+        entries = [{"filename": f"f{index}", "size_bytes": 2, "modified_at": "v1"} for index in range(20)]
+        with tempfile.TemporaryDirectory() as root, patch.multiple(media_download, MIN_TAR_FILES=1, MAX_TAR_BYTES=2):
+            with self.assertRaises(V2Error):
+                media_download.download_media(client, entries, Path(root) / "collection.media")
+
+        self.assertLessEqual(len(calls), 3, calls)
+
     def test_tar_batches_obey_128_mib_and_10000_file_limits(self) -> None:
         entries = [media_download.MediaEntry(str(index), "v", 16 * 1024) for index in range(10_001)]
         batches = media_download._tar_batches(entries)
