@@ -1,0 +1,84 @@
+{
+  "about": "Shared by the Kelma add-on for Anki (tests/fixtures/kelma_sync_summary_cases.json) and Kelma Review (shared/src/jvmTest/resources/kelma_sync_summary_cases.json). Keep both copies identical. Sizes are binary: 1 KB = 1024 bytes, 1 GB = 1024^3 bytes. Cards match the server by note GUID and ord (Kelma Review: by card id, equal here).",
+  "sizes": [
+    [0, "0 B"],
+    [1, "1 B"],
+    [1023, "1023 B"],
+    [1024, "1 KB"],
+    [1535, "1 KB"],
+    [1536, "2 KB"],
+    [1048063, "1023 KB"],
+    [1048064, "1.0 MB"],
+    [1048576, "1.0 MB"],
+    [1101004, "1.0 MB"],
+    [1101005, "1.1 MB"],
+    [52428800, "50.0 MB"],
+    [1073689395, "1023.9 MB"],
+    [1073689396, "1.00 GB"],
+    [1073741824, "1.00 GB"],
+    [3123080422, "2.91 GB"],
+    [3134474704, "2.92 GB"],
+    [5363340410, "4.99 GB"],
+    [5363340411, "5.00 GB"],
+    [5368709120, "5.00 GB"],
+    [21474836480, "20.00 GB"],
+    [1099511627776, "1024.00 GB"]
+  ],
+  "lines": [
+    {"state": "loading", "expected": "KelmaSync: …"},
+    {"state": "not_synced_yet", "expected": "KelmaSync: not synced yet"},
+    {"summary": {"synced_cards": 0, "waiting_cards": 0, "synced_bytes": 0}, "expected": "KelmaSync: 0 cards · 0 B"},
+    {"summary": {"synced_cards": 1, "waiting_cards": 0, "synced_bytes": 1023}, "expected": "KelmaSync: 1 card · 1023 B"},
+    {"summary": {"synced_cards": 11754, "waiting_cards": 0, "synced_bytes": 3134474704}, "expected": "KelmaSync: 11,754 cards · 2.92 GB"},
+    {"summary": {"synced_cards": 11754, "waiting_cards": 1200, "synced_bytes": 3134474704}, "expected": "KelmaSync: 11,754 cards · 2.92 GB · 1,200 waiting to sync"}
+  ],
+  "collections": [
+    {
+      "name": "synced cards, a server note without a card, a new local note, media not held",
+      "server": {
+        "cards": [{"id": 101, "guid": "gA", "ord": 0}, {"id": 102, "guid": "gA", "ord": 1}, {"id": 103, "guid": "gB", "ord": 0}],
+        "notes": ["gA", "gB", "gD"],
+        "media": [{"filename": "a.mp3", "size": 14400}, {"filename": "b.jpg", "size": 2000000}, {"filename": "c.png", "size": 500}]
+      },
+      "local": {
+        "cards": [{"id": 101, "guid": "gA", "ord": 0}, {"id": 102, "guid": "gA", "ord": 1}, {"id": 103, "guid": "gB", "ord": 0}, {"id": 104, "guid": "gD", "ord": 0}, {"id": 105, "guid": "gC", "ord": 0}],
+        "notes": [
+          {"guid": "gA", "fields": ["Scheinbar", "[sound:a.mp3]"], "tags": ["de"]},
+          {"guid": "gB", "fields": ["été", "日本語"], "tags": []},
+          {"guid": "gD", "fields": ["x"], "tags": ["a", "b"]},
+          {"guid": "gC", "fields": ["new", "note"], "tags": []}
+        ],
+        "media": ["a.mp3", "b.jpg", "new.png"]
+      },
+      "expected": {"synced_cards": 3, "waiting_cards": 2, "synced_bytes": 2014441, "line": "KelmaSync: 3 cards · 1.9 MB · 2 waiting to sync"}
+    },
+    {
+      "name": "never synced",
+      "server": null,
+      "local": {"cards": [{"id": 1, "guid": "g1", "ord": 0}], "notes": [{"guid": "g1", "fields": ["a"], "tags": []}], "media": []},
+      "expected": {"line": "KelmaSync: not synced yet"}
+    },
+    {
+      "name": "synced empty account",
+      "server": {"cards": [], "notes": [], "media": []},
+      "local": {"cards": [], "notes": [], "media": []},
+      "expected": {"synced_cards": 0, "waiting_cards": 0, "synced_bytes": 0, "line": "KelmaSync: 0 cards · 0 B"}
+    },
+    {
+      "name": "one card with emoji and Greek",
+      "server": {"cards": [{"id": 1, "guid": "g1", "ord": 0}], "notes": ["g1"], "media": []},
+      "local": {"cards": [{"id": 1, "guid": "g1", "ord": 0}], "notes": [{"guid": "g1", "fields": ["😀 smile", "Ελληνικά"], "tags": ["emoji"]}], "media": []},
+      "expected": {"synced_cards": 1, "waiting_cards": 0, "synced_bytes": 31, "line": "KelmaSync: 1 card · 31 B"}
+    },
+    {
+      "name": "a synced note deleted on this device",
+      "server": {
+        "cards": [{"id": 1, "guid": "g1", "ord": 0}, {"id": 2, "guid": "g2", "ord": 0}],
+        "notes": ["g1", "g2"],
+        "media": [{"filename": "big.mp4", "size": 1073741824}]
+      },
+      "local": {"cards": [{"id": 1, "guid": "g1", "ord": 0}], "notes": [{"guid": "g1", "fields": ["a"], "tags": []}], "media": ["big.mp4"]},
+      "expected": {"synced_cards": 1, "waiting_cards": 0, "synced_bytes": 1073741825, "line": "KelmaSync: 1 card · 1.00 GB"}
+    }
+  ]
+}
