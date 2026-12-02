@@ -19,6 +19,7 @@ from anki.collection import Collection
 
 from .client import V2Client
 from .media_download import delete_download_marker, download_media
+from .portable_files import local_name_problem
 
 _IMG_RE = re.compile(r'''(?i)<img\b[^>]*\bsrc=["']([^"']+)["']''')
 _SOUND_RE = re.compile(r'''\[sound:([^\]]+)\]''')
@@ -231,9 +232,17 @@ def sync_media_once(
     missing_entries: list[dict] = []
     scheduled_keys: set[str] = set()
     already_local = 0
+    unstorable: list[tuple[str, str]] = []
     for entry in server_entries:
         filename = str(entry.get("filename"))
         key = _media_name_key(filename)
+        problem = local_name_problem(filename)
+        if problem:
+            # Another device created a name this OS cannot store. Skip it
+            # rather than fail the whole sync or write to the wrong file.
+            unstorable.append((filename, problem))
+            result.skipped += 1
+            continue
         if key in local_files or key in scheduled_keys:
             already_local += 1
             result.skipped += 1
@@ -242,6 +251,13 @@ def sync_media_once(
         missing_entries.append(entry)
     total_downloads = len(missing_entries)
     download_bytes = sum(int(entry.get("size_bytes") or 0) for entry in missing_entries)
+    if progress and unstorable:
+        examples = "; ".join(f"{name!r} {why}" for name, why in unstorable[:3])
+        progress(
+            f"Media: skipped {len(unstorable):,} server file(s) whose names this "
+            f"computer cannot store (e.g. {examples}). Rename them on the device "
+            "that added them to sync them here."
+        )
     if progress:
         progress(
             f"Media download plan: {already_local:,} already local · "

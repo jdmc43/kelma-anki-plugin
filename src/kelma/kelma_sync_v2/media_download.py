@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 from queue import Queue
+import random
 import tarfile
 import tempfile
 import threading
@@ -16,13 +17,24 @@ import time
 from typing import Callable, Iterable
 
 from .client import V2Client, V2Error
+from .portable_files import local_name_problem, long_path, replace_with_retry
 
 MEDIA_WORKERS = 64
-MAX_TAR_PREPARATIONS = 5
+# KelmaSync admits only a few concurrent TAR preparations server-wide and
+# answers 429 beyond that; archives are downloaded one at a time anyway, so two
+# in flight keep the pipeline full without competing for the shared slots.
+MAX_TAR_PREPARATIONS = 2
 MAX_TAR_FILES = 10_000
 MAX_TAR_BYTES = 128 * 1024 * 1024
 MAX_MEDIA_BYTES = 100 * 1024 * 1024
 MAX_ATTEMPTS = 4
+# A prepare request that fails with 408/429/5xx or a dropped connection is
+# retried with capped exponential backoff (~3.5 minutes in total), so a short
+# server blip or a busy server no longer aborts an initial sync.
+MAX_PREPARE_ATTEMPTS = 10
+RETRY_BASE_SECONDS = 1.0
+RETRY_CAP_SECONDS = 30.0
+RETRY_AFTER_CAP_SECONDS = 120.0
 MIN_TAR_FILES = 1_000
 MIN_TAR_FILES_BY_BYTES = 128
 MIN_TAR_BYTES = 128 * 1024 * 1024
@@ -197,9 +209,21 @@ def _tar_batches(entries: list[MediaEntry]) -> list[tuple[MediaEntry, ...]]:
     return batches
 
 
-def _prepare(client: V2Client, entries: tuple[MediaEntry, ...], attempt: int) -> PreparedBatch:
+class _Stopped(Exception):
+    """The pipeline already failed; abandon this preparation."""
+
+
+def _prepare(
+    client: V2Client,
+    entries: tuple[MediaEntry, ...],
+    attempt: int,
+    stop: threading.Event | None = None,
+) -> PreparedBatch:
     last_error: Exception | None = None
-    for retry in range(MAX_ATTEMPTS):
+    for retry in range(MAX_PREPARE_ATTEMPTS):
+        if stop is not None and stop.is_set():
+            raise _Stopped()
+        retry_after: float | None = None
         try:
             response = client.prepare_media_tar([entry.filename for entry in entries])
             job_id = str(response.get("job_id") or "")
@@ -217,12 +241,21 @@ def _prepare(client: V2Client, entries: tuple[MediaEntry, ...], attempt: int) ->
         except V2Error as error:
             if error.status in (404, 405):
                 raise TarUnsupported() from error
-            if error.status not in (0, 408, 429) and not 500 <= error.status <= 599:
+            if not _transient(error.status):
                 raise
             last_error = error
-        if retry < MAX_ATTEMPTS - 1:
-            time.sleep(_retry_delay(retry))
-    raise V2Error(0, "media TAR preparation failed") from last_error
+            retry_after = getattr(error, "retry_after", None)
+        if retry < MAX_PREPARE_ATTEMPTS - 1:
+            delay = _retry_delay(retry, retry_after)
+            if stop is None:
+                time.sleep(delay)
+            elif stop.wait(delay):
+                raise _Stopped()
+    raise V2Error(
+        getattr(last_error, "status", 0),
+        f"media TAR preparation failed after {MAX_PREPARE_ATTEMPTS} attempts "
+        f"({_describe(last_error)}); retry sync to resume — completed files are kept",
+    ) from last_error
 
 
 def _download_tar_pipeline(
@@ -250,18 +283,30 @@ def _download_tar_pipeline(
                 f"{min(prepared_count, total_batches)}/{total_batches} prepared · {active}"
             )
 
+    # A look-ahead slot is held from preparation until the archive has been
+    # consumed, so at most MAX_TAR_PREPARATIONS archives wait on the server at
+    # once (they expire after 10 minutes and use the server's disk).
+    lookahead = threading.Semaphore(MAX_TAR_PREPARATIONS)
+    stop = threading.Event()
+
     def submit(pool: ThreadPoolExecutor, batch: tuple[MediaEntry, ...], attempt: int) -> None:
         def work() -> None:
             nonlocal prepared_count
+            while not lookahead.acquire(timeout=0.2):
+                if stop.is_set():
+                    return
             try:
-                prepared = _prepare(client, batch, attempt)
+                prepared = _prepare(client, batch, attempt, stop)
                 with jobs_lock:
                     prepared_jobs.add(prepared.job_id)
                 with state_lock:
                     prepared_count += 1
                 tracker.set_transport(detail())
                 ready.put((prepared, None))
+            except _Stopped:
+                lookahead.release()
             except Exception as error:  # noqa: BLE001
+                lookahead.release()
                 ready.put((None, error))
         pool.submit(work)
 
@@ -306,11 +351,14 @@ def _download_tar_pipeline(
                 with jobs_lock:
                     prepared_jobs.discard(prepared.job_id)
                 _delete_best_effort(client, prepared.job_id)
+                lookahead.release()
             with state_lock:
                 downloading = False
             tracker.set_transport(detail())
     finally:
-        pool.shutdown(wait=True, cancel_futures=False)
+        # After a failure, don't keep preparing (and retrying) the other batches.
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
         with jobs_lock:
             leftovers = list(prepared_jobs)
         for job_id in leftovers:
@@ -385,14 +433,14 @@ def _download_ordinary(
                 tracker.reset(entry.filename)
                 if error.status == 404:
                     return "missing", entry
-                if error.status not in (0, 408, 429) and not 500 <= error.status <= 599:
+                if not _transient(error.status):
                     raise
                 last_error = error
             except Exception as error:  # noqa: BLE001
                 tracker.reset(entry.filename)
                 last_error = error
             if attempt < MAX_ATTEMPTS - 1:
-                time.sleep(_retry_delay(attempt))
+                time.sleep(_retry_delay(attempt, getattr(last_error, "retry_after", None)))
         raise V2Error(0, "media connection failed; retry sync to resume completed downloads") from last_error
 
     with ThreadPoolExecutor(max_workers=MEDIA_WORKERS, thread_name_prefix="kelma-media-download") as pool:
@@ -437,7 +485,7 @@ def _publish_stream(source, media_dir: Path, staging: Path, entry: MediaEntry, t
             os.fsync(output.fileno())
         if count != entry.size_bytes:
             raise V2Error(0, "media response did not match its manifest size")
-        os.replace(temporary, destination)
+        replace_with_retry(temporary, destination)
         _write_marker(staging, entry)
         tracker.complete(entry)
     except Exception:
@@ -476,7 +524,7 @@ def _write_marker(staging: Path, entry: MediaEntry) -> None:
             )
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temporary, path)
+        replace_with_retry(temporary, path)
     finally:
         try:
             os.unlink(temporary)
@@ -503,7 +551,11 @@ def _completed(media_dir: Path, staging: Path, entry: MediaEntry) -> bool:
 def _safe_path(media_dir: Path, filename: str) -> Path:
     if not filename or filename in (".", "..") or "/" in filename or "\\" in filename:
         raise ValueError("KelmaSync returned an unsafe media filename")
-    return media_dir / filename
+    problem = local_name_problem(filename)
+    if problem:
+        raise ValueError(f"media filename {filename!r} {problem}")
+    # Long names inside a deep profile path can exceed MAX_PATH on Windows.
+    return Path(long_path(media_dir / filename))
 
 
 def _delete_best_effort(client: V2Client, job_id: str) -> None:
@@ -524,8 +576,35 @@ def _take(iterator: Iterable[MediaEntry], count: int) -> list[MediaEntry]:
     return values
 
 
-def _retry_delay(attempt: int) -> float:
-    return 0.25 * (2**attempt)
+def _transient(status: int) -> bool:
+    return status in (0, 408, 425, 429) or 500 <= status <= 599
+
+
+def _retry_delay(
+    attempt: int,
+    retry_after: float | None = None,
+    rand: Callable[[], float] | None = None,
+) -> float:
+    """Capped exponential backoff with jitter; never sooner than Retry-After.
+
+    Jitter spreads simultaneous clients (and our own parallel preparations)
+    apart, so they do not all hit a recovering server at the same instant.
+    """
+    ceiling = min(RETRY_CAP_SECONDS, RETRY_BASE_SECONDS * (2 ** attempt))
+    delay = ceiling * (0.5 + 0.5 * (rand or random.random)())
+    if retry_after is not None and retry_after > 0:
+        delay = max(delay, min(float(retry_after), RETRY_AFTER_CAP_SECONDS))
+    return delay
+
+
+def _describe(error: Exception | None) -> str:
+    if error is None:
+        return "no response"
+    status = getattr(error, "status", 0)
+    message = str(error) or type(error).__name__
+    if status:
+        return f"HTTP {status}: {message}"
+    return message
 
 
 def _format_bytes(size: int) -> str:
