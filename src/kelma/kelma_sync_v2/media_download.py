@@ -209,9 +209,20 @@ def _tar_batches(entries: list[MediaEntry]) -> list[tuple[MediaEntry, ...]]:
     return batches
 
 
-def _prepare(client: V2Client, entries: tuple[MediaEntry, ...], attempt: int) -> PreparedBatch:
+class _Stopped(Exception):
+    """The pipeline already failed; abandon this preparation."""
+
+
+def _prepare(
+    client: V2Client,
+    entries: tuple[MediaEntry, ...],
+    attempt: int,
+    stop: threading.Event | None = None,
+) -> PreparedBatch:
     last_error: Exception | None = None
     for retry in range(MAX_PREPARE_ATTEMPTS):
+        if stop is not None and stop.is_set():
+            raise _Stopped()
         retry_after: float | None = None
         try:
             response = client.prepare_media_tar([entry.filename for entry in entries])
@@ -235,7 +246,11 @@ def _prepare(client: V2Client, entries: tuple[MediaEntry, ...], attempt: int) ->
             last_error = error
             retry_after = getattr(error, "retry_after", None)
         if retry < MAX_PREPARE_ATTEMPTS - 1:
-            time.sleep(_retry_delay(retry, retry_after))
+            delay = _retry_delay(retry, retry_after)
+            if stop is None:
+                time.sleep(delay)
+            elif stop.wait(delay):
+                raise _Stopped()
     raise V2Error(
         getattr(last_error, "status", 0),
         f"media TAR preparation failed after {MAX_PREPARE_ATTEMPTS} attempts "
@@ -268,18 +283,30 @@ def _download_tar_pipeline(
                 f"{min(prepared_count, total_batches)}/{total_batches} prepared · {active}"
             )
 
+    # A look-ahead slot is held from preparation until the archive has been
+    # consumed, so at most MAX_TAR_PREPARATIONS archives wait on the server at
+    # once (they expire after 10 minutes and use the server's disk).
+    lookahead = threading.Semaphore(MAX_TAR_PREPARATIONS)
+    stop = threading.Event()
+
     def submit(pool: ThreadPoolExecutor, batch: tuple[MediaEntry, ...], attempt: int) -> None:
         def work() -> None:
             nonlocal prepared_count
+            while not lookahead.acquire(timeout=0.2):
+                if stop.is_set():
+                    return
             try:
-                prepared = _prepare(client, batch, attempt)
+                prepared = _prepare(client, batch, attempt, stop)
                 with jobs_lock:
                     prepared_jobs.add(prepared.job_id)
                 with state_lock:
                     prepared_count += 1
                 tracker.set_transport(detail())
                 ready.put((prepared, None))
+            except _Stopped:
+                lookahead.release()
             except Exception as error:  # noqa: BLE001
+                lookahead.release()
                 ready.put((None, error))
         pool.submit(work)
 
@@ -324,11 +351,14 @@ def _download_tar_pipeline(
                 with jobs_lock:
                     prepared_jobs.discard(prepared.job_id)
                 _delete_best_effort(client, prepared.job_id)
+                lookahead.release()
             with state_lock:
                 downloading = False
             tracker.set_transport(detail())
     finally:
-        pool.shutdown(wait=True, cancel_futures=False)
+        # After a failure, don't keep preparing (and retrying) the other batches.
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
         with jobs_lock:
             leftovers = list(prepared_jobs)
         for job_id in leftovers:
