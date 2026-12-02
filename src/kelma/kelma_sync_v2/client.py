@@ -26,6 +26,9 @@ _STALE_CONNECTION_ERRORS = (
     http.client.CannotSendRequest,
     http.client.BadStatusLine,
     ConnectionResetError,
+    # Windows reports a peer-closed idle socket as WSAECONNABORTED (10053) on
+    # the next send instead of a reset or broken pipe.
+    ConnectionAbortedError,
     BrokenPipeError,
 )
 
@@ -33,10 +36,23 @@ _STALE_CONNECTION_ERRORS = (
 class V2Error(RuntimeError):
     """Base error raised by the v2 client."""
 
-    def __init__(self, status: int, message: str, payload: Any = None) -> None:
+    def __init__(
+        self, status: int, message: str, payload: Any = None, retry_after: float | None = None
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.payload = payload
+        # Seconds the server asked us to wait (Retry-After), when it said so.
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(value: Any) -> float | None:
+    """Parse a delta-seconds Retry-After header (HTTP dates are ignored)."""
+    try:
+        seconds = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds >= 0 else None
 
 
 class V2Conflict(V2Error):
@@ -403,7 +419,12 @@ class V2Client:
             if status == 409 and isinstance(payload, dict):
                 raise V2Conflict(payload)
             message = payload.get("message") if isinstance(payload, dict) else str(payload or "")
-            raise V2Error(status, message or f"the server answered {status}", payload)
+            raise V2Error(
+                status,
+                message or f"the server answered {status}",
+                payload,
+                _retry_after_seconds(response_headers.get("retry-after")),
+            )
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -425,7 +446,9 @@ class V2Client:
             if err.code == 409 and isinstance(payload, dict):
                 raise V2Conflict(payload) from err
             message = payload.get("message") if isinstance(payload, dict) else str(payload or err)
-            raise V2Error(err.code, message, payload) from err
+            raise V2Error(
+                err.code, message, payload, _retry_after_seconds(err.headers.get("Retry-After"))
+            ) from err
         except urllib.error.URLError as err:
             raise V2Error(0, "connection failed") from err
 
@@ -513,7 +536,10 @@ class V2Client:
                 err.read(64 * 1024)
             finally:
                 err.close()
-            raise V2Error(err.code, "media request failed") from err
+            raise V2Error(
+                err.code, "media request failed",
+                retry_after=_retry_after_seconds(err.headers.get("Retry-After")),
+            ) from err
         except urllib.error.URLError as err:
             raise V2Error(0, "media connection failed") from err
 

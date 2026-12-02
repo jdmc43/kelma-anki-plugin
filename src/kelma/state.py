@@ -18,6 +18,7 @@ from typing import Optional
 from anki.collection import Collection
 
 from . import paths
+from .kelma_sync_v2.portable_files import replace_with_retry
 
 def _path() -> str:
     return os.path.join(paths.profile_dir(), "kelma_state.json")
@@ -39,7 +40,7 @@ def save(state: dict) -> None:
             json.dump(state, f)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        replace_with_retry(tmp, path)
     except Exception as err:  # noqa: BLE001 - persistence is best-effort
         # Never crash the caller, but do NOT hide the failure: a silently
         # missing state file makes every card look like a pending local change.
