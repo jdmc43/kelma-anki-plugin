@@ -1,0 +1,282 @@
+"""FSRS-7 for interim intervals in Anki (pure Python, no dependencies).
+
+A float port of open-spaced-repetition/fsrs-rs v7.0.0 ``src/model_v7.rs`` and
+the review step of ``src/model.rs`` (BSD-3-Clause, Copyright (c) 2023, Open
+Spaced Repetition; see THIRD_PARTY_NOTICES.md), plus Kelma's scheduling policy
+``kelma-fsrs7-policy`` v1. It follows KelmaSync's Go ``Scheduler7``
+operation for operation; ``tests/fixtures/fsrs-rs-7.0.0-vectors.json`` (shared
+byte-for-byte with KelmaSync, Kelma Review and the web) pins it.
+
+Policy: memory advances with the elapsed time in fractional days, so
+same-day reviews count; an interval that rounds (half to even) to at least a
+day is a Review interval of that many days; shorter ones stay Learning (or
+Relearning after Review), due after the interval in whole minutes, no sooner
+than the first learning/relearning step (60 s when there are none).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+from typing import Iterable, Optional, Sequence
+
+POLICY_VERSION = 1
+
+DEFAULT_PARAMETERS: tuple[float, ...] = (
+    0.1104, 2.2395, 3.9221, 11.7841, 6.1686, 0.6457, 3.6807, 1.9795, 0.0, 1.3826, 0.7024, 0.5999,
+    0.8146, 0.6398, 1.0, 1.3207, 0.6707, 3.8668, 0.4416, 0.0934, 1.8631, 0.6162, 1.0869, 0.1567,
+    0.0801, 0.2421, 0.9464, 0.1433, 0.7145, 0.0, 0.5667, 0.3734, 0.5333, 0.3048,
+)
+
+# fsrs-rs parameter_clipper_v7.rs. Parameters 1-3 must also be non-decreasing
+# and parameter 26 at least max(parameter 25, 0.5).
+_BOUNDS: tuple[tuple[float, float], ...] = (
+    (0.0001, 50), (0.0001, 100), (0.0001, 100), (0.0001, 100),
+    (1, 10), (0.001, 4), (0.1, 4),
+    (0, 4), (0, 1.2), (0.3, 3), (0.01, 1.5), (0.1, 1), (0, 3.5), (0, 1), (1, 7),
+    (0, 4), (0, 2), (0.5, 6), (0.001, 1.5), (0.001, 1), (0, 5), (0, 1), (1, 7),
+    (0.01, 0.25), (0.01, 0.95), (0.2, 0.85), (0.5, 0.99), (0.01, 1), (0.1, 1),
+    (0, 0.9), (0.1, 1.1), (0, 1), (0, 0.6), (0, 0.6),
+)
+
+DAY_MS = 86_400_000
+_S_MIN, _S_MAX = 0.0001, 36_500.0
+_D_MIN, _D_MAX = 1.0, 10.0
+_DR_MIN, _DR_MAX = 0.0001, 0.9999
+_NEWTON_STEPS = 7
+_BISECTION_STEPS = 50
+_MIN_T = 1.0 / 86_400.0
+
+LEARNING, REVIEW, RELEARNING = "Learning", "Review", "Relearning"
+RATINGS = {"Again": 1, "Hard": 2, "Good": 3, "Easy": 4}
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return min(max(value, low), high)
+
+
+def round_half_even(value: float) -> float:
+    lower = math.floor(value)
+    difference = value - lower
+    if difference > 0.5:
+        return lower + 1.0
+    if difference < 0.5:
+        return float(lower)
+    return float(lower) if lower % 2 == 0 else lower + 1.0
+
+
+def validate_parameters(parameters: Sequence[float]) -> None:
+    """Raise ValueError unless parameters are a valid FSRS-7 set."""
+    if len(parameters) != 34:
+        raise ValueError(f"FSRS-7 needs 34 parameters, got {len(parameters)}")
+    for index, value in enumerate(parameters):
+        low, high = _BOUNDS[index]
+        if 1 <= index <= 3:
+            low = max(low, parameters[index - 1])
+        if index == 26:
+            low = max(low, parameters[25])
+        if not math.isfinite(value) or value < low or value > high:
+            raise ValueError(f"FSRS-7 parameter[{index}]={value} outside [{low},{high}]")
+
+
+@dataclass(frozen=True)
+class Memory:
+    stability: float
+    difficulty: float
+    stability_fast: float
+
+
+class Model:
+    """The FSRS-7 memory model for one parameter set."""
+
+    def __init__(self, parameters: Sequence[float] = DEFAULT_PARAMETERS) -> None:
+        validate_parameters(parameters)
+        self.w = tuple(float(value) for value in parameters)
+
+    def _initial_difficulty(self, rating: int) -> float:
+        return self.w[4] - math.exp(self.w[5] * (rating - 1)) + 1.0
+
+    def _next_difficulty(self, difficulty: float, rating: int, retention: float) -> float:
+        delta = -self.w[6] * (rating - 3.0)
+        if rating == 1:
+            delta *= retention + 0.1
+        damped = difficulty + (10.0 - difficulty) * delta / 9.0
+        return _clamp(self._initial_difficulty(4) * 0.01 + damped * 0.99, _D_MIN, _D_MAX)
+
+    def _stability_for_set(self, last_s: float, last_d: float, r: float, rating: int, start: int) -> float:
+        w = self.w
+        hard_penalty = w[start + 6] if rating == 2 else 1.0
+        easy_bonus = w[start + 7] if rating == 4 else 1.0
+        failure = w[start + 3] * ((last_s + 1.0) ** w[start + 4] - 1.0) * math.exp((1.0 - r) * w[start + 5])
+        post_lapse = min(last_s, failure)
+        increase = (
+            math.exp(w[start] - 1.5)
+            * (11.0 - last_d)
+            * last_s ** (-w[start + 1])
+            * (math.exp((1.0 - r) * w[start + 2]) - 1.0)
+            * hard_penalty
+            * easy_bonus
+            + 1.0
+        )
+        result = max(post_lapse, last_s * increase) if rating > 1 else post_lapse
+        return _clamp(result, _S_MIN, _S_MAX)
+
+    def _fast_recall(self, t: float, stability_fast: float) -> float:
+        t = max(t, 0.0)
+        s_fast = _clamp(stability_fast, _S_MIN, _S_MAX)
+        decay = -_clamp(self.w[23] * s_fast ** (self.w[33] - 0.3), 0.01, 0.95)
+        factor = math.exp(min(math.log(self.w[25]) / decay, 60.0)) - 1.0
+        return (1.0 + factor * (t / s_fast)) ** decay
+
+    def _curve(self, t: float, memory: Memory) -> tuple[float, float]:
+        """Recall probability after t days, and its derivative in t."""
+        w = self.w
+        t = max(t, 0.0)
+        s = max(memory.stability, _S_MIN)
+        s_fast = max(memory.stability_fast, _S_MIN)
+        d = _clamp(memory.difficulty, _D_MIN, _D_MAX)
+
+        decay1 = -_clamp(w[23] * s_fast ** (w[33] - 0.3), 0.01, 0.95)
+        factor1 = math.exp(min(math.log(w[25]) / decay1, 60.0)) - 1.0
+        base1 = 1.0 + factor1 * (t / s_fast)
+        r1 = base1 ** decay1
+        dr1 = decay1 * base1 ** (decay1 - 1.0) * factor1 / s_fast
+
+        decay2 = -_clamp(w[24], 0.01, 0.95)
+        factor2 = w[26] ** (1.0 / decay2) - 1.0
+        timescale = math.exp((d - 5.0) * (w[32] - 0.3))
+        base2 = 1.0 + factor2 * timescale * (t / s)
+        r2 = base2 ** decay2
+        dr2 = decay2 * base2 ** (decay2 - 1.0) * factor2 * timescale / s
+
+        weight1 = w[27] * s_fast ** (-w[29])
+        weight2 = w[28] * s ** w[30] * math.exp((d - 5.0) * (w[31] - 0.5))
+        retention = (weight1 * r1 + weight2 * r2) / (weight1 + weight2)
+        derivative = (weight1 * dr1 + weight2 * dr2) / max(weight1 + weight2, 1e-9)
+        return retention * (1.0 - 2e-5) + 1e-5, derivative * (1.0 - 2e-5)
+
+    def retrievability(self, t: float, memory: Memory) -> float:
+        return self._curve(t, memory)[0]
+
+    def initial_memory(self, rating: int) -> Memory:
+        stability = _clamp(self.w[rating - 1], _S_MIN, _S_MAX)
+        return Memory(
+            stability,
+            _clamp(self._initial_difficulty(rating), _D_MIN, _D_MAX),
+            _clamp(stability * 0.8, _S_MIN, _S_MAX),
+        )
+
+    def next_memory(self, previous: Memory, elapsed_days: float, rating: int) -> Memory:
+        last = Memory(
+            _clamp(previous.stability, _S_MIN, _S_MAX),
+            _clamp(previous.difficulty, _D_MIN, _D_MAX),
+            _clamp(previous.stability_fast, _S_MIN, _S_MAX),
+        )
+        elapsed = max(elapsed_days, 0.0)
+        r = self.retrievability(elapsed, last)
+        slow = self._stability_for_set(last.stability, last.difficulty, r, rating, 7)
+        r_fast = self._fast_recall(elapsed, last.stability_fast)
+        fast = self._stability_for_set(last.stability_fast, last.difficulty, r_fast, rating, 15)
+        if rating == 1:
+            fast = min(fast, slow * 0.8)
+        return Memory(slow, self._next_difficulty(last.difficulty, rating, r), _clamp(fast, _S_MIN, _S_MAX))
+
+    def _bisection(self, memory: Memory, desired: float) -> float:
+        low, high = 0.0, max(memory.stability, memory.stability_fast, 1.0)
+        while self.retrievability(high, memory) > desired and high < _S_MAX:
+            high = min(high * 2.0, _S_MAX)
+        for _ in range(_BISECTION_STEPS):
+            mid = (low + high) * 0.5
+            if self.retrievability(mid, memory) > desired:
+                low = mid
+            else:
+                high = mid
+        return _clamp((low + high) * 0.5, 0.0, _S_MAX)
+
+    def interval(self, memory: Memory, desired_retention: float) -> float:
+        """Fractional days until recall falls to desired_retention."""
+        desired = _clamp(desired_retention, _DR_MIN, _DR_MAX)
+        if desired >= _DR_MAX:
+            return 0.0
+        state = Memory(
+            _clamp(memory.stability, _S_MIN, _S_MAX),
+            _clamp(memory.difficulty, _D_MIN, _D_MAX),
+            _clamp(memory.stability_fast, _S_MIN, _S_MAX),
+        )
+        min_log_t, max_log_t = math.log(_MIN_T), math.log(_S_MAX)
+        log_t = math.log(max(state.stability, state.stability_fast, _MIN_T))
+        for _ in range(_NEWTON_STEPS):
+            log_t = _clamp(log_t, min_log_t, max_log_t)
+            t = _clamp(math.exp(log_t), _MIN_T, _S_MAX)
+            recall, derivative = self._curve(t, state)
+            slope = min(derivative * t, -1e-12)
+            log_t -= _clamp((recall - desired) / slope, -4.0, 4.0)
+            if not math.isfinite(log_t):
+                return self._bisection(state, desired)
+        interval = _clamp(math.exp(log_t), 0.0, _S_MAX)
+        recall = self.retrievability(interval, state)
+        if math.isfinite(recall) and abs(recall - desired) <= 1e-3:
+            return interval
+        return self._bisection(state, desired)
+
+
+@dataclass(frozen=True)
+class Card:
+    """A card's FSRS-7 schedule after its latest review."""
+
+    state: str
+    memory: Memory
+    due_at_ms: int
+    last_review_ms: int
+    interval_days: float  # unrounded model interval, before the maximum interval
+
+
+@dataclass(frozen=True)
+class Config:
+    parameters: tuple[float, ...] = DEFAULT_PARAMETERS
+    desired_retention: float = 0.9
+    learning_steps_seconds: tuple[int, ...] = (60, 600)
+    relearning_steps_seconds: tuple[int, ...] = (600,)
+    maximum_interval: int = 36_500
+
+
+class Scheduler:
+    """FSRS-7 with kelma-fsrs7-policy v1."""
+
+    def __init__(self, config: Config = Config()) -> None:
+        if not 0 < config.desired_retention <= 1:
+            raise ValueError("desired retention must be in (0, 1]")
+        if not 1 <= config.maximum_interval <= 36_500:
+            raise ValueError("maximum interval must be in [1, 36500]")
+        self.config = config
+        self.model = Model(config.parameters)
+
+    def review(self, card: Optional[Card], rating: int, reviewed_at_ms: int) -> Card:
+        if rating not in (1, 2, 3, 4):
+            raise ValueError(f"invalid rating {rating}")
+        if card is None:
+            memory = self.model.initial_memory(rating)
+            previous_state = LEARNING
+        else:
+            elapsed = max((reviewed_at_ms - card.last_review_ms) / DAY_MS, 0.0)
+            memory = self.model.next_memory(card.memory, elapsed, rating)
+            previous_state = card.state
+        raw = self.model.interval(memory, self.config.desired_retention)
+        interval = min(raw, float(self.config.maximum_interval))
+        days = round_half_even(interval)
+        if days >= 1:
+            return Card(REVIEW, memory, reviewed_at_ms + int(days) * DAY_MS, reviewed_at_ms, raw)
+        relearning = previous_state in (REVIEW, RELEARNING)
+        steps = self.config.relearning_steps_seconds if relearning else self.config.learning_steps_seconds
+        floor_ms = (steps[0] if steps else 60) * 1000
+        delay_ms = max(int(round_half_even(interval * 1440)) * 60_000, floor_ms)
+        return Card(RELEARNING if relearning else LEARNING, memory, reviewed_at_ms + delay_ms, reviewed_at_ms, raw)
+
+    def replay(self, reviews: Iterable[tuple[int, int]]) -> Optional[Card]:
+        """Replay (reviewed_at_ms, rating) pairs ordered by time; None if there are none."""
+        card: Optional[Card] = None
+        for reviewed_at_ms, rating in sorted(reviews):
+            card = self.review(card, rating, reviewed_at_ms)
+        return card
+
+    def retrievability(self, card: Card, at_ms: int) -> float:
+        return self.model.retrievability(max((at_ms - card.last_review_ms) / DAY_MS, 0.0), card.memory)

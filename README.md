@@ -253,6 +253,16 @@ way. After uploading reviews, a sync waits for the server to schedule them and
 pulls the result in the same pass. Cards placed by older versions on UTC days
 are moved once (and again if the study-day policy changes).
 
+**FSRS-6 or FSRS-7.** The account chooses its scheduler on kelma.tech or in
+Kelma Review; the KelmaSync menu shows it ("Scheduler: FSRS-7"). Under FSRS-6
+(the default) Anki schedules natively, as above. Anki's scheduler is FSRS-6, so
+under FSRS-7 the add-on re-dates each card answered in the Kelma profile right
+after the answer, from the card's review history, with the same FSRS-7
+KelmaSync runs (`kelma/fsrs7.py`, a port of fsrs-rs v7.0.0 checked against the
+shared golden vectors). One Undo reverts the answer and the re-date together.
+Anki's answer buttons still preview its FSRS-6 intervals; the next sync brings
+KelmaSync's dates, which match the re-dated ones.
+
 **Same daily counts as Kelma Review.** Kelma Review allots new cards first
 (they count against the review limit), applies every parent deck's limits and
 buries siblings, and it counts what was studied today from the review history,
