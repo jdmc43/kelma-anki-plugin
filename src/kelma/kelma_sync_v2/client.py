@@ -110,9 +110,17 @@ class V2Client:
         """The account's study-day policy (time zone, day-start hour)."""
         return self._json("GET", "/v2/study-day-policy", None) or {}
 
+    # Algorithms the add-on schedules: FSRS-6 natively in Anki, FSRS-7 by
+    # re-dating each answered card (kelma.fsrs7). KelmaSync shows clients that
+    # don't list the account's algorithm an FSRS-6 view.
+    SCHEDULER_ALGORITHMS = "fsrs-6,fsrs-7"
+
     def scheduler_profile(self) -> dict[str, Any]:
         """The account FSRS profile and the server projection queue counts."""
-        return self._json("GET", "/v2/scheduler-profile", None) or {}
+        return self._json(
+            "GET", "/v2/scheduler-profile", None,
+            headers={"X-Kelma-Scheduler-Algorithms": self.SCHEDULER_ALGORITHMS},
+        ) or {}
 
     def usage(self) -> dict[str, int]:
         """Return exact account-wide bytes currently stored by KelmaSync."""
@@ -349,6 +357,7 @@ class V2Client:
         force: bool = False,
         content_type: str = "application/json",
         timeout: int | None = None,
+        headers: dict[str, str] | None = None,
     ) -> Any:
         raw = self._request(
             method,
@@ -358,6 +367,7 @@ class V2Client:
             force=force,
             content_type=content_type,
             timeout=timeout,
+            extra_headers=headers,
         )
         if raw == b"" or raw is None:
             return None
@@ -376,6 +386,7 @@ class V2Client:
         force: bool = False,
         content_type: str = "application/json",
         timeout: int | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> bytes:
         url = self.endpoint + path
         data: bytes | None
@@ -401,6 +412,8 @@ class V2Client:
             headers["Authorization"] = f"Bearer {self.token}"
         if force:
             headers["Force-Override"] = "true"
+        if extra_headers:
+            headers.update(extra_headers)
 
         if self._can_keep_alive():
             status, response_headers, raw = self._keep_alive_request(

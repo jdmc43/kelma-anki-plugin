@@ -1641,6 +1641,21 @@ def _install_kelma_queue_rules() -> None:
     _apply_kelma_queue_rules()
 
 
+def _redate_with_fsrs7(_reviewer, card, _ease) -> None:
+    """FSRS-7 accounts: re-date the card just answered in the Kelma profile."""
+    if mw.col is None or _current_account_provider() != accounts.KELMA:
+        return
+    try:
+        from . import fsrs7_redate
+        fsrs7_redate.redate_answered_card(mw.col, card.id)
+    except Exception as err:  # noqa: BLE001 - Anki's own date stays until the next sync
+        print(f"Kelma FSRS-7 re-date: {err}")
+
+
+def _install_fsrs7_redate() -> None:
+    gui_hooks.reviewer_did_answer_card.append(_redate_with_fsrs7)
+
+
 def _install_profile_tracking() -> None:
     gui_hooks.profile_did_open.append(_remember_ankiweb_profile)
     _remember_ankiweb_profile()
@@ -1803,6 +1818,13 @@ def _v2_sync_menu() -> None:
     panel_action.setDefaultWidget(panel)
     menu.addAction(panel_action)
     menu.addSeparator()
+    if on_kelma and mw.col is not None:
+        try:
+            from .kelma_sync_v2 import scheduler_settings
+            algorithm = menu.addAction(scheduler_settings.algorithm_label(mw.col))
+            algorithm.setEnabled(False)  # information: the account chooses it on kelma.tech or Kelma Review
+        except Exception as err:  # noqa: BLE001 - a label must never break the menu
+            print(f"Kelma scheduler label: {err}")
     details = menu.addAction("Last sync details…") if on_kelma and _SYNC_DIALOG is not None else None
     server_action = menu.addAction("Sync server…") if on_kelma else None
     redownload = menu.addAction("Delete and redownload media…") if on_kelma else None
@@ -2347,6 +2369,7 @@ def setup() -> None:
     steps.insert(1, ("Kelma profile", _ensure_kelma_profile))
     steps.append(("profile tracking", _install_profile_tracking))
     steps.append(("Kelma daily limits", _install_kelma_queue_rules))
+    steps.append(("FSRS-7 re-dating", _install_fsrs7_redate))
     steps.append(("sync spinner", lambda: gui_hooks.top_toolbar_did_redraw.append(_keep_spinner_after_redraw)))
     steps.append(("old dual-sync copies", _install_legacy_copy_check))
 
