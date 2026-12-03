@@ -142,6 +142,48 @@ class AnkiHoldBackTest(unittest.TestCase):
         self.assertEqual(self._queue(self.base), 0, "the answer is undone")
         self.assertEqual(self._queue(self.built), -2, "and the hold-back with it")
 
+    def test_the_switch_turned_back_on_elsewhere_reaches_anki_whatever_the_timestamps(self) -> None:
+        from kelma.kelma_sync_v2 import anki_apply, anki_local, deck_sync
+
+        def record(config, modified):
+            return {"name": "Chemie", "config": config, "client_modified_at": modified,
+                    "checksum": anki_local.deck_checksum(anki_local.normalize_deck_config(config))}
+
+        off = record({"newLimit": 20, "reviewLimit": 200, "prerequisites": False}, "2026-12-03T15:20:00Z")
+        anki_apply.apply_deck(self.col, off)
+        self.assertEqual(self.prerequisites.waiting_card_ids(self.col, [self.link]), set(), "switched off")
+        # Anki's daily limits save the deck later than the server's change (its mod moves on).
+        deck = self.col.decks.get(self.did)
+        deck["newLimitToday"] = {"limit": 20, "today": self.col.sched.today}
+        self.col.decks.save(deck)
+        on = record({"newLimit": 20, "reviewLimit": 200}, "2026-12-03T15:30:00Z")
+        local = {item["name"]: item for item in anki_local.deck_manifest(self.col)}["Chemie"]
+
+        class Client:
+            pushed: list = []
+
+            def batch_pull(self, **request):
+                return {"decks": [on]}
+
+            def put_deck(self, *args, **kwargs):
+                self.pushed.append(args)
+
+        # An "equivalent" verdict from before (local off, server on) must not hide the change.
+        stale = {"Chemie": [local["checksum"], on["checksum"]]}
+        result = deck_sync.sync_decks_once(
+            self.col, Client(), server_manifest={"decks": [on]}, newest_wins=True, equivalent=stale,
+        )
+        self.assertEqual((result.pulled, result.pushed, Client.pushed), (1, 0, []))
+        self.assertNotIn("prerequisites", self.col.decks.get(self.did), "on is the key's absence")
+        self.assertEqual(self.prerequisites.waiting_card_ids(self.col, [self.link]), {self.built[1]})
+
+        # And off again elsewhere: pulled the same way.
+        off_again = record({"newLimit": 20, "reviewLimit": 200, "prerequisites": False}, "2026-12-03T15:00:00Z")
+        Client.batch_pull = lambda self, **request: {"decks": [off_again]}
+        result = deck_sync.sync_decks_once(self.col, Client(), server_manifest={"decks": [off_again]}, newest_wins=True)
+        self.assertEqual(result.pulled, 1)
+        self.assertIs(self.col.decks.get(self.did)["prerequisites"], False)
+
     def test_links_from_a_manifest(self) -> None:
         rows = [
             {"prerequisite_note_guid": "a", "prerequisite_ord": 0, "dependent_note_guid": "b", "dependent_ord": 1, "linked": True},

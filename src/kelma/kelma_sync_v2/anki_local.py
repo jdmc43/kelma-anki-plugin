@@ -300,6 +300,16 @@ DECK_BOOKKEEPING_KEYS = (
 )
 
 
+# Kelma deck settings whose default is the key's absence (`prerequisites`: on
+# unless false). The server's copy decides, a missing key included, so a switch
+# turned back on elsewhere also reaches Anki.
+KEYS_DEFAULT_WHEN_ABSENT = ("prerequisites",)
+
+
+def holds_default_when_absent_keys(deck: dict[str, Any]) -> bool:
+    return any(key in deck for key in KEYS_DEFAULT_WHEN_ABSENT)
+
+
 def normalize_deck_config(config: dict[str, Any]) -> dict[str, Any]:
     """The cross-client form of a deck config, for local and server copies.
 
@@ -405,6 +415,7 @@ def deck_manifest(col: Collection, deck_names: list[str] | None = None) -> list[
             "name": name,
             "checksum": deck_checksum(cfg),
             "modified_at": iso_from_anki_mod(int(deck.get("mod", 0) or 0)),
+            "recheck": holds_default_when_absent_keys(deck),
         })
     return out
 
