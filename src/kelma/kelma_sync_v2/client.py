@@ -100,10 +100,17 @@ class V2Client:
 
     # -------------------------------------------------------------- manifest --
 
-    def manifest(self, since: Optional[str] = None) -> dict[str, Any]:
+    def manifest(self, since: Optional[str] = None, card_links_since: Optional[str] = None) -> dict[str, Any]:
+        """The server manifest. card_links_since is the card links' own cursor
+        ('' = every link); servers without links ignore it."""
         path = "/v2/sync/manifest"
+        query = {}
         if since:
-            path += "?" + urllib.parse.urlencode({"since": since})
+            query["since"] = since
+        if card_links_since is not None:
+            query["card_links_since"] = card_links_since
+        if query:
+            path += "?" + urllib.parse.urlencode(query)
         return self._json("GET", path, None)
 
     def study_day_policy(self) -> dict[str, Any]:

@@ -108,8 +108,9 @@ class ManifestCacheTest(unittest.TestCase):
             self.token = "token-a"
             self.full, self.delta, self.calls = full, delta, []
 
-        def manifest(self, since=None):
+        def manifest(self, since=None, card_links_since=None):
             self.calls.append(since)
+            self.links_asked = getattr(self, "links_asked", []) + [card_links_since]
             return dict(self.delta if since else self.full)
 
     def test_uses_the_cache_and_a_delta_then_refreshes_daily(self) -> None:
@@ -142,7 +143,7 @@ class ManifestCacheTest(unittest.TestCase):
             client = self.Client(BASE, {})
             manifest_cache.save(col, client, dict(BASE, _kelma_full_at=time.time()))
 
-            def failing(since=None):
+            def failing(since=None, card_links_since=None):
                 client.calls.append(since)
                 if since:
                     raise RuntimeError("offline")
@@ -172,3 +173,33 @@ class ManifestCacheTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CardLinksInTheManifestCacheTest(unittest.TestCase):
+    """Card prerequisites ride on the cached manifest with their own cursor."""
+
+    def test_links_are_asked_with_their_own_cursor_and_merged(self) -> None:
+        link = {"prerequisite_note_guid": "a", "prerequisite_ord": 0, "dependent_note_guid": "b",
+                "dependent_ord": 0, "linked": True, "intent_id": "i1", "client_modified_at": "2026-11-23T09:00:00Z"}
+        full = dict(BASE, capabilities=["card_links_v1"], card_links=[link])
+        delta = {"server_time": "2026-11-23T11:00:00Z", "capabilities": ["card_links_v1"],
+                 "card_links": [dict(link, linked=False, intent_id="i2")]}
+        with tempfile.TemporaryDirectory() as folder:
+            col = SimpleNamespace(path=str(Path(folder) / "collection.anki2"))
+            client = ManifestCacheTest.Client(full, delta)
+            first = manifest_cache.fetch(col, client)
+            self.assertEqual(first["_kelma_links_since"], BASE["server_time"])
+            manifest_cache.save(col, client, first)
+            second = manifest_cache.fetch(col, client)
+            self.assertEqual(client.links_asked, ["", BASE["server_time"]])
+            self.assertEqual([row["linked"] for row in second["card_links"]], [False])
+            self.assertEqual(second["_kelma_links_since"], "2026-11-23T11:00:00Z")
+
+    def test_a_server_without_links_never_gets_a_links_cursor(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            col = SimpleNamespace(path=str(Path(folder) / "collection.anki2"))
+            client = ManifestCacheTest.Client(BASE, {"server_time": "2026-11-23T11:00:00Z"})
+            manifest_cache.save(col, client, manifest_cache.fetch(col, client))
+            second = manifest_cache.fetch(col, client)
+            self.assertNotIn("_kelma_links_since", second)
+            self.assertEqual(client.links_asked, ["", ""])
