@@ -9,7 +9,7 @@ from typing import Any
 from anki.collection import Collection
 
 from .client import V2Client
-from . import kelma_queue, manifest_cache, schedule_alignment, scheduler_settings
+from . import kelma_queue, manifest_cache, prerequisites, schedule_alignment, scheduler_settings
 from .study_days import StudyDayMapper
 from .card_sync import CardSyncConflict, CardSyncResult, sync_cards_once
 from .deck_sync import DeckSyncConflict, DeckSyncResult, sync_decks_once
@@ -376,6 +376,8 @@ def sync_content_once(
     # one and merges what changed since (`since` delta), which is the same as
     # a fresh full manifest at a fraction of the server's cost.
     manifest = manifest_cache.fetch(col, client, progress=progress)
+    # Card prerequisites are account-wide: taken before the manifest is scoped.
+    card_links = prerequisites.links_from_manifest(manifest)
     if deck_name and not deck_names:
         deck_names = [deck_name]
     if deck_names is not None:
@@ -668,6 +670,15 @@ def sync_content_once(
             result.cards.pulled += rescheduled.pulled
             result.cards.pushed += rescheduled.pushed
     if day_mapper is not None:
+        # Cards waiting for their prerequisites are held back (buried for
+        # today) before today's counts are worked out, as in Kelma Review.
+        try:
+            if card_links is not None:
+                prerequisites.save_links(col, card_links)
+            prerequisites.apply(col)
+        except Exception as err:  # noqa: BLE001 - holding back is a convenience
+            if progress:
+                progress(f"Prerequisites: could not hold back waiting cards ({err})")
         # Today's counts as Kelma Review shows them (new cards first, all
         # parent limits, siblings buried).
         try:

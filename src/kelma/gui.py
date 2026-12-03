@@ -48,7 +48,7 @@ from aqt.qt import (
 from aqt.utils import tooltip, askUser
 
 from . import accounts, branding, config, consts, deckbadges, features, legacy_copies, paths, progress_log, state, sync_server, updater
-from .kelma_sync_v2 import kelma_queue
+from .kelma_sync_v2 import kelma_queue, prerequisites
 
 _orig_sync = None
 _V2_ACTIVE_ACTION: str | None = None
@@ -1623,9 +1623,14 @@ def _remember_ankiweb_profile() -> None:
 
 
 def _apply_kelma_queue_rules() -> None:
-    """Today's counts as Kelma Review shows them, in KelmaSync profiles."""
+    """Today's counts as Kelma Review shows them, in KelmaSync profiles: cards
+    waiting for their prerequisites held back first, then the daily limits."""
     if mw.col is None or _V2_ACTIVE_ACTION or _current_account_provider() != accounts.KELMA:
         return
+    try:
+        prerequisites.apply(mw.col)
+    except Exception as err:  # noqa: BLE001 - holding back is a convenience
+        print(f"Kelma prerequisites: {err}")
     try:
         if kelma_queue.apply(mw.col) and mw.state == "deckBrowser":
             mw.deckBrowser.refresh()
@@ -1654,6 +1659,22 @@ def _redate_with_fsrs7(_reviewer, card, _ease) -> None:
 
 def _install_fsrs7_redate() -> None:
     gui_hooks.reviewer_did_answer_card.append(_redate_with_fsrs7)
+
+
+def _install_prerequisites() -> None:
+    gui_hooks.reviewer_did_answer_card.append(_follow_prerequisites)
+
+
+def _follow_prerequisites(_reviewer, _card, _ease) -> None:
+    """After an answer, cards that start or stop waiting for their prerequisites
+    follow at once, within the answer's undo step (Undo reverts both)."""
+    if mw.col is None or _current_account_provider() != accounts.KELMA:
+        return
+    try:
+        step = int(mw.col.undo_status().last_step or 0)
+        prerequisites.apply(mw.col, merge_into_undo_step=step or None)
+    except Exception as err:  # noqa: BLE001 - the next sync or day change applies it
+        print(f"Kelma prerequisites: {err}")
 
 
 def _install_profile_tracking() -> None:
@@ -2376,6 +2397,7 @@ def setup() -> None:
     steps.append(("profile tracking", _install_profile_tracking))
     steps.append(("Kelma daily limits", _install_kelma_queue_rules))
     steps.append(("FSRS-7 re-dating", _install_fsrs7_redate))
+    steps.append(("Card prerequisites", _install_prerequisites))
     steps.append(("sync spinner", lambda: gui_hooks.top_toolbar_did_redraw.append(_keep_spinner_after_redraw)))
     steps.append(("old dual-sync copies", _install_legacy_copy_check))
 
