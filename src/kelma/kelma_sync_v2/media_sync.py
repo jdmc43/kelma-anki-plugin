@@ -17,7 +17,7 @@ from typing import Iterable
 
 from anki.collection import Collection
 
-from .client import V2Client
+from .client import V2Client, V2Error
 from .media_download import delete_download_marker, download_media
 from .portable_files import local_name_problem
 
@@ -26,10 +26,47 @@ _SOUND_RE = re.compile(r'''\[sound:([^\]]+)\]''')
 
 
 @dataclass
+class StorageFull:
+    """KelmaSync refused new media: the account's storage on that server is full.
+
+    Studying keeps syncing (reviews, scheduling and note text are already
+    uploaded); the refused files wait in this collection until there is room.
+    """
+
+    used_bytes: int = 0
+    quota_bytes: int = 0
+    plans_url: str = ""
+
+    @classmethod
+    def from_error(cls, err: Exception) -> "StorageFull | None":
+        payload = getattr(err, "payload", None)
+        if not (isinstance(err, V2Error) and err.status == 507 and isinstance(payload, dict)
+                and payload.get("error") == "storage_quota_exceeded"):
+            return None
+        plans = str(payload.get("plans_url") or "")
+        return cls(
+            used_bytes=int(payload.get("used_bytes") or 0),
+            quota_bytes=int(payload.get("quota_bytes") or 0),
+            plans_url=plans if plans.startswith("https://") else "",
+        )
+
+    @property
+    def message(self) -> str:
+        usage = ""
+        if self.quota_bytes > 0:
+            usage = f" ({_format_gb(self.used_bytes)} of {_format_gb(self.quota_bytes)} used)"
+        text = (f"KelmaSync storage is full{usage}. Studying keeps syncing; new media waits in this "
+                "collection until you delete media or get more storage.")
+        return f"{text} Plans: {self.plans_url}" if self.plans_url else text
+
+
+@dataclass
 class MediaSyncResult:
     uploaded: int = 0
     downloaded: int = 0
     skipped: int = 0
+    # Set when KelmaSync refused new media because the account's storage is full.
+    storage_full: StorageFull | None = None
 
 
 def referenced_media_filenames(
@@ -170,7 +207,7 @@ def sync_media_once(
             f"KelmaSync; {upload_total} new file(s) ({_format_mib(upload_bytes_total)})"
         )
 
-    def upload_one(item: tuple[str, Path, int]) -> tuple[str, int]:
+    def upload_one(item: tuple[str, Path, int]) -> tuple[str, int, StorageFull | None]:
         filename, path, size = item
         data = path.read_bytes()
         content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
@@ -178,8 +215,11 @@ def sync_media_once(
         for attempt in range(3):
             try:
                 client.put_media(filename, data, content_type)
-                return filename, size
+                return filename, size, None
             except Exception as err:  # noqa: BLE001
+                full = StorageFull.from_error(err)
+                if full is not None:
+                    return filename, size, full  # not retried: the file waits here
                 last_error = err
                 if attempt < 2:
                     time.sleep(0.5 * (attempt + 1))
@@ -195,7 +235,11 @@ def sync_media_once(
         while pending:
             completed, pending = wait(pending, return_when=FIRST_COMPLETED)
             for future in completed:
-                filename, size = future.result()
+                filename, size, full = future.result()
+                if full is not None:
+                    # Everything else would be refused too: stop sending media.
+                    result.storage_full = full
+                    continue
                 server_files.add(filename)
                 server_file_keys.add(_media_name_key(filename))
                 result.uploaded += 1
@@ -209,11 +253,15 @@ def sync_media_once(
                         f"Media upload {result.uploaded}/{upload_total} · "
                         f"{_format_mib(uploaded_bytes)} / {_format_mib(upload_bytes_total)}"
                     )
+                if result.storage_full is not None:
+                    continue
                 try:
                     item = next(upload_iter)
                 except StopIteration:
                     continue
                 pending.add(pool.submit(upload_one, item))
+    if result.storage_full is not None and progress:
+        progress(result.storage_full.message)
 
     if progress:
         progress("Media: checking server files against local media…")
@@ -321,3 +369,8 @@ def _safe_media_path(media_dir: Path, filename: str) -> Path:
     # _clean_media_name rejects both path separator styles and dot segments, so
     # joining the single filename is safe without expensive filesystem resolve.
     return media_dir / clean
+
+
+def _format_gb(size: int) -> str:
+    value = size / (1024 ** 3)
+    return f"{value:.0f} GB" if value >= 10 else f"{value:.1f} GB"

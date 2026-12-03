@@ -2053,7 +2053,7 @@ def _sync_summary(result) -> str:
         for part in (result.notes, result.cards, result.reviews)
         for attr in ("pushed", "pulled")
     ) + int(result.media.uploaded or 0) + int(result.media.downloaded or 0)
-    if not moved:
+    if not moved and result.media.storage_full is None:
         return "Kelma: up to date"
     pieces = []
     for label, part in (("card", result.cards), ("note", result.notes), ("review", result.reviews)):
@@ -2063,7 +2063,10 @@ def _sync_summary(result) -> str:
     media = int(result.media.uploaded or 0) + int(result.media.downloaded or 0)
     if media:
         pieces.append(f"{media} media file{'' if media == 1 else 's'}")
-    return "Kelma synced: " + ", ".join(pieces)
+    summary = "Kelma synced: " + ", ".join(pieces) if pieces else "Kelma: up to date"
+    if result.media.storage_full is not None:
+        summary += " · KelmaSync storage is full: new media waits. Click Sync for details."
+    return summary
 
 
 def _v2_sync_kelma() -> None:
@@ -2173,7 +2176,10 @@ def _v2_sync_kelma() -> None:
             f"daily limits {result.reviews.study_days_pushed}/{result.reviews.study_days_applied}, "
             f"media {result.media.uploaded}/{result.media.downloaded}."
         )
-        finish(msg, ok=True, note=_sync_summary(result))
+        full = result.media.storage_full
+        if full is not None:
+            msg += " " + full.message
+        finish(msg, ok=full is None, note=_sync_summary(result))
 
     try:
         mw.taskman.run_in_background(_work, _done, uses_collection=True)
