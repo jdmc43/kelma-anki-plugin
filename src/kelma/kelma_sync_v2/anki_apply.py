@@ -11,6 +11,7 @@ from typing import Any
 
 from anki.collection import Collection
 
+from . import anki_local
 from .conflict_policy import modified_timestamp
 
 
@@ -37,6 +38,9 @@ def apply_deck(col: Collection, record: dict[str, Any]) -> str:
     cfg.pop("id", None)
     cfg.pop("name", None)
     deck.update(cfg)
+    for key in anki_local.KEYS_DEFAULT_WHEN_ABSENT:
+        if key not in cfg:
+            deck.pop(key, None)
     deck["name"] = name
     deck["mod"] = _source_modified_seconds(record)
     deck["usn"] = 0

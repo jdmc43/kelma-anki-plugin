@@ -53,6 +53,10 @@ def sync_decks_once(
     # keys, Anki's daily bookkeeping), which would otherwise be pulled again
     # on every sync without ever converging.
     known = equivalent if equivalent is not None else {}
+    # A deck holding a setting whose default is absence (prerequisites off) is
+    # checked against the server's copy every time: an earlier "equivalent"
+    # verdict may predate the setting being turned back on elsewhere.
+    recheck = {name for name, entry in local.items() if entry.get("recheck")}
 
     def pair(name: str) -> list[str]:
         return [str(local[name].get("checksum") or ""), str(server[name].get("checksum") or "")]
@@ -61,7 +65,7 @@ def sync_decks_once(
         name for name in names
         if name in server
         and (name not in local or local[name].get("checksum") != server[name].get("checksum"))
-        and not (name in local and known.get(name) == pair(name))
+        and not (name in local and name not in recheck and known.get(name) == pair(name))
     ])
 
     def same(name: str) -> bool:
@@ -70,7 +74,7 @@ def sync_decks_once(
             return False
         if l.get("checksum") == s.get("checksum"):
             return True
-        if known.get(name) == pair(name):
+        if name not in recheck and known.get(name) == pair(name):
             return True
         record = records.get(name)
         if record is None:
@@ -126,6 +130,13 @@ def sync_decks_once(
             result.pulled += 1
             continue
         if l and s:
+            record = records.get(name)
+            if record is not None and _only_kelma_settings_differ(col, name, record.get("config") or {}):
+                # Anki can't change these settings, so the server's copy wins
+                # whatever the timestamps say (Anki's daily limits move `mod`).
+                pull(name)
+                result.pulled += 1
+                continue
             winner = (
                 newest_side(
                     l, s, utc_now=server_manifest.get("server_time")
@@ -178,11 +189,30 @@ def _applying_changes_nothing(col: Collection, name: str, server_config: dict[st
     if record is None:
         return False
     local_config = record["config"]
+    return _server_keys_match(local_config, server_config) and _kelma_settings_match(local_config, server_config)
+
+
+def _only_kelma_settings_differ(col: Collection, name: str, server_config: dict[str, Any]) -> bool:
+    """Whether the copies differ only in Kelma's settings that Anki has no
+    control for (the prerequisites switch), so the server's copy is the one."""
+    record = anki_local.deck_record(col, name)
+    if record is None:
+        return False
+    local_config = record["config"]
+    return _server_keys_match(local_config, server_config) and not _kelma_settings_match(local_config, server_config)
+
+
+def _server_keys_match(local_config: dict[str, Any], server_config: dict[str, Any]) -> bool:
     return all(
         local_config.get(key) == value
         for key, value in server_config.items()
-        if key not in anki_local.DECK_BOOKKEEPING_KEYS
+        if key not in anki_local.DECK_BOOKKEEPING_KEYS and key not in anki_local.KEYS_DEFAULT_WHEN_ABSENT
     )
+
+
+def _kelma_settings_match(local_config: dict[str, Any], server_config: dict[str, Any]) -> bool:
+    # A missing key is the default (on) on either side.
+    return all(local_config.get(key) == server_config.get(key) for key in anki_local.KEYS_DEFAULT_WHEN_ABSENT)
 
 
 def _prefetch_server_decks(client: V2Client, names: list[str]) -> dict[str, dict[str, Any]]:
