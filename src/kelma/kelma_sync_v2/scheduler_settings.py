@@ -73,6 +73,8 @@ def _remember_algorithm(col, profile: dict[str, Any]) -> None:
             "learning_steps_seconds": [int(value) for value in profile.get("learning_steps_seconds") or []],
             "relearning_steps_seconds": [int(value) for value in profile.get("relearning_steps_seconds") or []],
             "maximum_interval": int(profile.get("maximum_interval", 36500) or 36500),
+            # When the account switched to FSRS-7 (policy v2); none from older servers.
+            "switched_at_ms": int(profile.get("fsrs7_switched_at_ms") or 0) or None,
         })
         col.set_config(ALGORITHM_KEY, "fsrs-7")
     else:
