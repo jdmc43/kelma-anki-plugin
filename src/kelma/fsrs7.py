@@ -3,15 +3,18 @@
 A float port of open-spaced-repetition/fsrs-rs v7.0.0 ``src/model_v7.rs`` and
 the review step of ``src/model.rs`` (BSD-3-Clause, Copyright (c) 2023, Open
 Spaced Repetition; see THIRD_PARTY_NOTICES.md), plus Kelma's scheduling policy
-``kelma-fsrs7-policy`` v1. It follows KelmaSync's Go ``Scheduler7``
-operation for operation; ``tests/fixtures/fsrs-rs-7.0.0-vectors.json`` (shared
-byte-for-byte with KelmaSync, Kelma Review and the web) pins it.
+``kelma-fsrs7-policy`` v2. It follows KelmaSync's Go ``Scheduler7``
+operation for operation; ``tests/fixtures/fsrs-rs-7.0.0-vectors.json`` and
+``tests/fixtures/kelma-fsrs7-policy-v2-vectors.json`` (shared byte-for-byte
+with KelmaSync, Kelma Review and the web) pin it.
 
 Policy: memory advances with the elapsed time in fractional days, so
 same-day reviews count; an interval that rounds (half to even) to at least a
 day is a Review interval of that many days; shorter ones stay Learning (or
 Relearning after Review), due after the interval in whole minutes, no sooner
-than the first learning/relearning step (60 s when there are none).
+than the first learning/relearning step (60 s when there are none). An answer
+given before the account switched to FSRS-7 (``Config.switched_at_ms``, v2)
+can't leave a card short-term: it is a Review due one day later instead.
 """
 from __future__ import annotations
 
@@ -19,7 +22,7 @@ import math
 from dataclasses import dataclass, replace
 from typing import Iterable, Optional, Sequence
 
-POLICY_VERSION = 1
+POLICY_VERSION = 2
 
 DEFAULT_PARAMETERS: tuple[float, ...] = (
     0.1104, 2.2395, 3.9221, 11.7841, 6.1686, 0.6457, 3.6807, 1.9795, 0.0, 1.3826, 0.7024, 0.5999,
@@ -237,10 +240,12 @@ class Config:
     learning_steps_seconds: tuple[int, ...] = (60, 600)
     relearning_steps_seconds: tuple[int, ...] = (600,)
     maximum_interval: int = 36_500
+    # When the account switched to FSRS-7 (KelmaSync's fsrs7_switched_at_ms); None = policy v1.
+    switched_at_ms: Optional[int] = None
 
 
 class Scheduler:
-    """FSRS-7 with kelma-fsrs7-policy v1."""
+    """FSRS-7 with kelma-fsrs7-policy v2."""
 
     def __init__(self, config: Config = Config()) -> None:
         if not 0 < config.desired_retention <= 1:
@@ -263,8 +268,9 @@ class Scheduler:
         raw = self.model.interval(memory, self.config.desired_retention)
         interval = min(raw, float(self.config.maximum_interval))
         days = round_half_even(interval)
-        if days >= 1:
-            return Card(REVIEW, memory, reviewed_at_ms + int(days) * DAY_MS, reviewed_at_ms, raw)
+        switched_at = self.config.switched_at_ms
+        if days >= 1 or (switched_at is not None and reviewed_at_ms < switched_at):
+            return Card(REVIEW, memory, reviewed_at_ms + max(int(days), 1) * DAY_MS, reviewed_at_ms, raw)
         relearning = previous_state in (REVIEW, RELEARNING)
         steps = self.config.relearning_steps_seconds if relearning else self.config.learning_steps_seconds
         floor_ms = (steps[0] if steps else 60) * 1000
