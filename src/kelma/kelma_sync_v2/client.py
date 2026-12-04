@@ -26,6 +26,9 @@ _STALE_CONNECTION_ERRORS = (
     http.client.CannotSendRequest,
     http.client.BadStatusLine,
     ConnectionResetError,
+    # Windows reports a peer-closed idle socket as WSAECONNABORTED (10053) on
+    # the next send instead of a reset or broken pipe.
+    ConnectionAbortedError,
     BrokenPipeError,
 )
 
@@ -33,10 +36,23 @@ _STALE_CONNECTION_ERRORS = (
 class V2Error(RuntimeError):
     """Base error raised by the v2 client."""
 
-    def __init__(self, status: int, message: str, payload: Any = None) -> None:
+    def __init__(
+        self, status: int, message: str, payload: Any = None, retry_after: float | None = None
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.payload = payload
+        # Seconds the server asked us to wait (Retry-After), when it said so.
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(value: Any) -> float | None:
+    """Parse a delta-seconds Retry-After header (HTTP dates are ignored)."""
+    try:
+        seconds = float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds >= 0 else None
 
 
 class V2Conflict(V2Error):
@@ -84,19 +100,34 @@ class V2Client:
 
     # -------------------------------------------------------------- manifest --
 
-    def manifest(self, since: Optional[str] = None) -> dict[str, Any]:
+    def manifest(self, since: Optional[str] = None, card_links_since: Optional[str] = None) -> dict[str, Any]:
+        """The server manifest. card_links_since is the card links' own cursor
+        ('' = every link); servers without links ignore it."""
         path = "/v2/sync/manifest"
+        query = {}
         if since:
-            path += "?" + urllib.parse.urlencode({"since": since})
+            query["since"] = since
+        if card_links_since is not None:
+            query["card_links_since"] = card_links_since
+        if query:
+            path += "?" + urllib.parse.urlencode(query)
         return self._json("GET", path, None)
 
     def study_day_policy(self) -> dict[str, Any]:
         """The account's study-day policy (time zone, day-start hour)."""
         return self._json("GET", "/v2/study-day-policy", None) or {}
 
+    # Algorithms the add-on schedules: FSRS-6 natively in Anki, FSRS-7 by
+    # re-dating each answered card (kelma.fsrs7). KelmaSync shows clients that
+    # don't list the account's algorithm an FSRS-6 view.
+    SCHEDULER_ALGORITHMS = "fsrs-6,fsrs-7"
+
     def scheduler_profile(self) -> dict[str, Any]:
         """The account FSRS profile and the server projection queue counts."""
-        return self._json("GET", "/v2/scheduler-profile", None) or {}
+        return self._json(
+            "GET", "/v2/scheduler-profile", None,
+            headers={"X-Kelma-Scheduler-Algorithms": self.SCHEDULER_ALGORITHMS},
+        ) or {}
 
     def usage(self) -> dict[str, int]:
         """Return exact account-wide bytes currently stored by KelmaSync."""
@@ -333,6 +364,7 @@ class V2Client:
         force: bool = False,
         content_type: str = "application/json",
         timeout: int | None = None,
+        headers: dict[str, str] | None = None,
     ) -> Any:
         raw = self._request(
             method,
@@ -342,6 +374,7 @@ class V2Client:
             force=force,
             content_type=content_type,
             timeout=timeout,
+            extra_headers=headers,
         )
         if raw == b"" or raw is None:
             return None
@@ -360,6 +393,7 @@ class V2Client:
         force: bool = False,
         content_type: str = "application/json",
         timeout: int | None = None,
+        extra_headers: dict[str, str] | None = None,
     ) -> bytes:
         url = self.endpoint + path
         data: bytes | None
@@ -385,6 +419,8 @@ class V2Client:
             headers["Authorization"] = f"Bearer {self.token}"
         if force:
             headers["Force-Override"] = "true"
+        if extra_headers:
+            headers.update(extra_headers)
 
         if self._can_keep_alive():
             status, response_headers, raw = self._keep_alive_request(
@@ -403,7 +439,12 @@ class V2Client:
             if status == 409 and isinstance(payload, dict):
                 raise V2Conflict(payload)
             message = payload.get("message") if isinstance(payload, dict) else str(payload or "")
-            raise V2Error(status, message or f"the server answered {status}", payload)
+            raise V2Error(
+                status,
+                message or f"the server answered {status}",
+                payload,
+                _retry_after_seconds(response_headers.get("retry-after")),
+            )
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -425,7 +466,9 @@ class V2Client:
             if err.code == 409 and isinstance(payload, dict):
                 raise V2Conflict(payload) from err
             message = payload.get("message") if isinstance(payload, dict) else str(payload or err)
-            raise V2Error(err.code, message, payload) from err
+            raise V2Error(
+                err.code, message, payload, _retry_after_seconds(err.headers.get("Retry-After"))
+            ) from err
         except urllib.error.URLError as err:
             raise V2Error(0, "connection failed") from err
 
@@ -513,7 +556,10 @@ class V2Client:
                 err.read(64 * 1024)
             finally:
                 err.close()
-            raise V2Error(err.code, "media request failed") from err
+            raise V2Error(
+                err.code, "media request failed",
+                retry_after=_retry_after_seconds(err.headers.get("Retry-After")),
+            ) from err
         except urllib.error.URLError as err:
             raise V2Error(0, "media connection failed") from err
 

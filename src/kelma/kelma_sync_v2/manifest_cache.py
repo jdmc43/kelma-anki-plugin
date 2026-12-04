@@ -16,11 +16,15 @@ import json
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
+
+from .portable_files import replace_with_retry
 
 CACHE_VERSION = 1
 FULL_REFRESH_SECONDS = 24 * 3600
-_FILENAME = "kelma_server_manifest.json.gz"
+FILENAME = "kelma_server_manifest.json.gz"
+_FILENAME = FILENAME
 
 _KEY_OF: dict[str, Callable[[dict[str, Any]], str]] = {
     "notes": lambda row: str(row.get("guid", "")),
@@ -31,6 +35,9 @@ _KEY_OF: dict[str, Callable[[dict[str, Any]], str]] = {
     "reviews": lambda row: str(row.get("review_id", "")),
     "review_retractions": lambda row: str(row.get("review_id", "")),
     "study_days": lambda row: f"{row.get('day', '')}\x00{row.get('deck_name', '')}",
+    # Card prerequisites (card_links_v1): one row per pair ever linked.
+    "card_links": lambda row: "\x00".join(str(row.get(key, "")) for key in (
+        "prerequisite_note_guid", "prerequisite_ord", "dependent_note_guid", "dependent_ord")),
     "tombstones": lambda row: str(
         row.get("id") or f"{row.get('type', '')}\x00{row.get('resource_id', '')}\x00{row.get('deleted_at', '')}"
     ),
@@ -129,16 +136,55 @@ def _load(col, client) -> dict[str, Any] | None:
     return cached
 
 
+def last_synced(col_path: str, endpoint: str, token: str) -> dict[str, Any] | None:
+    """The server manifest saved by the last completed sync of this account.
+
+    Unlike the sync's own reuse, its age does not matter: it describes the
+    synced state until the next sync. None when there is none for this account.
+    """
+    path = Path(os.path.dirname(col_path)) / _FILENAME
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            cached = json.load(handle)
+    except (OSError, ValueError, EOFError):
+        return None
+    if not isinstance(cached, dict) or cached.get("version") != CACHE_VERSION:
+        return None
+    identity = _identity(SimpleNamespace(endpoint=str(endpoint or "").rstrip("/"), token=token))
+    if cached.get("endpoint") != identity["endpoint"] or cached.get("account") != identity["account"]:
+        return None
+    manifest = cached.get("manifest")
+    return manifest if isinstance(manifest, dict) and manifest.get("server_time") else None
+
+
+def _links_since(manifest: dict[str, Any]) -> str:
+    """The card links' own cursor kept with a manifest ('' = ask for every link)."""
+    return str(manifest.get("_kelma_links_since") or "")
+
+
+def _with_links_cursor(merged: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any]:
+    """A server that keeps links sent them all up to its server_time; one that
+    doesn't never gets a cursor, so it sends all links once it keeps them."""
+    if "card_links_v1" in (delta.get("capabilities") or []) and isinstance(delta.get("card_links"), list):
+        merged["_kelma_links_since"] = delta["server_time"]
+    else:
+        merged.pop("_kelma_links_since", None)
+        merged.pop("card_links", None)
+    return merged
+
+
 def fetch(col, client, *, progress=None) -> dict[str, Any]:
     """The current full server manifest: cached copy plus delta, or a full fetch."""
     cached = _load(col, client)
     if cached is not None:
         try:
-            delta = client.manifest(since=cached["manifest"]["server_time"])
+            delta = client.manifest(
+                since=cached["manifest"]["server_time"], card_links_since=str(cached.get("links_since") or ""),
+            )
         except Exception:  # noqa: BLE001 - fall back to a full manifest
             delta = None
         if isinstance(delta, dict) and delta.get("server_time"):
-            merged = merge(cached["manifest"], delta)
+            merged = _with_links_cursor(merge(cached["manifest"], delta), delta)
             merged["_kelma_full_at"] = cached.get("full_at", 0)
             merged["_kelma_changes"] = _changes(delta)
             equivalent = cached.get("equivalent")
@@ -148,7 +194,8 @@ def fetch(col, client, *, progress=None) -> dict[str, Any]:
             return merged
     if progress:
         progress("Fetching the full server manifest…")
-    manifest = client.manifest()
+    manifest = client.manifest(card_links_since="")
+    manifest = _with_links_cursor(manifest, manifest)
     manifest["_kelma_full_at"] = time.time()
     manifest["_kelma_changes"] = -1  # a full fetch is always saved
     return manifest
@@ -156,8 +203,8 @@ def fetch(col, client, *, progress=None) -> dict[str, Any]:
 
 def refresh(client, manifest: dict[str, Any]) -> dict[str, Any]:
     """`manifest` updated with what changed on the server since it was taken."""
-    delta = client.manifest(since=manifest["server_time"])
-    merged = merge(manifest, delta)
+    delta = client.manifest(since=manifest["server_time"], card_links_since=_links_since(manifest))
+    merged = _with_links_cursor(merge(manifest, delta), delta)
     merged["_kelma_full_at"] = manifest.get("_kelma_full_at", 0)
     previous = int(manifest.get("_kelma_changes", -1))
     merged["_kelma_changes"] = -1 if previous < 0 else previous + _changes(delta)
@@ -178,6 +225,7 @@ def save(col, client, manifest: dict[str, Any]) -> None:
         **_identity(client),
         "full_at": manifest.get("_kelma_full_at", 0),
         "equivalent": manifest.get("_kelma_equivalent") or {},
+        "links_since": _links_since(manifest),
         "manifest": {key: value for key, value in manifest.items() if not key.startswith("_kelma")},
     }
     path = _path(col)
@@ -189,7 +237,7 @@ def save(col, client, manifest: dict[str, Any]) -> None:
             json.dumps(payload, separators=(",", ":")).encode("utf-8"), compresslevel=1
         )
         temporary.write_bytes(data)
-        os.replace(temporary, path)
+        replace_with_retry(temporary, path)
     except OSError:
         try:
             temporary.unlink()

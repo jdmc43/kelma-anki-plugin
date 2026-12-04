@@ -11,6 +11,7 @@ from typing import Any
 
 from anki.collection import Collection
 
+from . import anki_local
 from .conflict_policy import modified_timestamp
 
 
@@ -37,6 +38,9 @@ def apply_deck(col: Collection, record: dict[str, Any]) -> str:
     cfg.pop("id", None)
     cfg.pop("name", None)
     deck.update(cfg)
+    for key in anki_local.KEYS_DEFAULT_WHEN_ABSENT:
+        if key not in cfg:
+            deck.pop(key, None)
     deck["name"] = name
     deck["mod"] = _source_modified_seconds(record)
     deck["usn"] = 0
@@ -209,6 +213,13 @@ def _anki_compatible_notetype_definition(
                 (
                     old
                     for old in old_items
+                    if isinstance(old, dict) and item.get("id") is not None and old.get("id") == item.get("id")
+                ),
+                None,
+            ) or next(
+                (
+                    old
+                    for old in old_items
                     if isinstance(old, dict)
                     and (
                         old.get("ord") == item.get("ord")
@@ -227,7 +238,43 @@ def _anki_compatible_notetype_definition(
 
     hydrate("flds", col.models.new_field, "Field")
     hydrate("tmpls", col.models.new_template, "Card")
+    if existing and isinstance(existing.get("flds"), list) and "flds" in definition:
+        # Anki reads a field's "ord" in an update as its position before the update and moves every note's
+        # field contents accordingly (None = a new, empty field). The server's ords are positions after the
+        # change, so a field added, deleted or reordered elsewhere (Kelma Review) would land in the wrong place.
+        for field, ord_before in zip(compatible["flds"], _field_ords_before(definition["flds"], existing["flds"])):
+            field["ord"] = ord_before
     return compatible
+
+
+def _field_ords_before(remote_fields: list[Any], local_fields: list[Any]) -> list[int | None]:
+    """Each server field's position in the local note type, or None for a new field.
+
+    Matched by Anki's field id, then by name; a field without an id (older data) falls back to its position
+    when that local field isn't taken. A field whose id this collection doesn't know is new.
+    """
+    local = [f for f in local_fields if isinstance(f, dict)]
+    by_id = {f["id"]: i for i, f in enumerate(local) if f.get("id") is not None}
+    by_name = {f.get("name"): i for i, f in enumerate(local)}
+    claimed: set[int] = set()
+    result: list[int | None] = []
+    for index, field in enumerate(remote_fields):
+        if not isinstance(field, dict):
+            result.append(None)
+            continue
+        fid = field.get("id")
+        old = by_id.get(fid) if fid is not None else None
+        if old is None or old in claimed:
+            old = by_name.get(field.get("name"))
+        if (old is None or old in claimed) and fid is None:
+            position = field.get("ord", index)
+            old = position if isinstance(position, int) and 0 <= position < len(local) else None
+        if old is not None and old in claimed:
+            old = None
+        if old is not None:
+            claimed.add(old)
+        result.append(old)
+    return result
 
 
 def apply_notetype(col: Collection, record: dict[str, Any]) -> int:

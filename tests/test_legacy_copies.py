@@ -71,7 +71,10 @@ class LegacyCopiesTest(unittest.TestCase):
             _write(elsewhere / "keep.anki2", 10)
             _write(elsewhere / "media" / "keep.jpg", 10)
             profile.mkdir()
-            os.symlink(elsewhere / "keep.anki2", profile / "kelma_shadow_kelmasync.anki2")
+            try:
+                os.symlink(elsewhere / "keep.anki2", profile / "kelma_shadow_kelmasync.anki2")
+            except OSError as err:  # Windows without Developer Mode / admin rights
+                self.skipTest(f"symlinks unavailable: {err}")
             os.symlink(elsewhere / "media", profile / "kelma_shadow_kelmasync.media")
             self.assertEqual(legacy_copies.find(str(profile)), [])
 

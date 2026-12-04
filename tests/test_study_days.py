@@ -5,13 +5,16 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "src"))
 
 from kelma.kelma_sync_v2.study_days import DAY_MS, StudyDayMapper
 
-NY = ZoneInfo("America/New_York")
+try:
+    NY = ZoneInfo("America/New_York")
+except ZoneInfoNotFoundError:  # Windows Python without the tzdata package
+    raise unittest.SkipTest("no IANA time zone database (install tzdata)")
 POLICY = {"timezone_id": "America/New_York", "day_start_hour": 4}
 
 

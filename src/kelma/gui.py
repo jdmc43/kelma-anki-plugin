@@ -48,7 +48,7 @@ from aqt.qt import (
 from aqt.utils import tooltip, askUser
 
 from . import accounts, branding, config, consts, deckbadges, features, legacy_copies, paths, progress_log, state, sync_server, updater
-from .kelma_sync_v2 import kelma_queue
+from .kelma_sync_v2 import kelma_queue, prerequisites
 
 _orig_sync = None
 _V2_ACTIVE_ACTION: str | None = None
@@ -1623,9 +1623,14 @@ def _remember_ankiweb_profile() -> None:
 
 
 def _apply_kelma_queue_rules() -> None:
-    """Today's counts as Kelma Review shows them, in KelmaSync profiles."""
+    """Today's counts as Kelma Review shows them, in KelmaSync profiles: cards
+    waiting for their prerequisites held back first, then the daily limits."""
     if mw.col is None or _V2_ACTIVE_ACTION or _current_account_provider() != accounts.KELMA:
         return
+    try:
+        prerequisites.apply(mw.col)
+    except Exception as err:  # noqa: BLE001 - holding back is a convenience
+        print(f"Kelma prerequisites: {err}")
     try:
         if kelma_queue.apply(mw.col) and mw.state == "deckBrowser":
             mw.deckBrowser.refresh()
@@ -1639,6 +1644,37 @@ def _install_kelma_queue_rules() -> None:
     if day_changed is not None:
         day_changed.append(_apply_kelma_queue_rules)
     _apply_kelma_queue_rules()
+
+
+def _redate_with_fsrs7(_reviewer, card, _ease) -> None:
+    """FSRS-7 accounts: re-date the card just answered in the Kelma profile."""
+    if mw.col is None or _current_account_provider() != accounts.KELMA:
+        return
+    try:
+        from . import fsrs7_redate
+        fsrs7_redate.redate_answered_card(mw.col, card.id)
+    except Exception as err:  # noqa: BLE001 - Anki's own date stays until the next sync
+        print(f"Kelma FSRS-7 re-date: {err}")
+
+
+def _install_fsrs7_redate() -> None:
+    gui_hooks.reviewer_did_answer_card.append(_redate_with_fsrs7)
+
+
+def _install_prerequisites() -> None:
+    gui_hooks.reviewer_did_answer_card.append(_follow_prerequisites)
+
+
+def _follow_prerequisites(_reviewer, _card, _ease) -> None:
+    """After an answer, cards that start or stop waiting for their prerequisites
+    follow at once, within the answer's undo step (Undo reverts both)."""
+    if mw.col is None or _current_account_provider() != accounts.KELMA:
+        return
+    try:
+        step = int(mw.col.undo_status().last_step or 0)
+        prerequisites.apply(mw.col, merge_into_undo_step=step or None)
+    except Exception as err:  # noqa: BLE001 - the next sync or day change applies it
+        print(f"Kelma prerequisites: {err}")
 
 
 def _install_profile_tracking() -> None:
@@ -1803,6 +1839,13 @@ def _v2_sync_menu() -> None:
     panel_action.setDefaultWidget(panel)
     menu.addAction(panel_action)
     menu.addSeparator()
+    if on_kelma and mw.col is not None:
+        try:
+            from .kelma_sync_v2 import scheduler_settings
+            algorithm = menu.addAction(scheduler_settings.algorithm_label(mw.col))
+            algorithm.setEnabled(False)  # information: the account chooses it on kelma.tech or Kelma Review
+        except Exception as err:  # noqa: BLE001 - a label must never break the menu
+            print(f"Kelma scheduler label: {err}")
     details = menu.addAction("Last sync details…") if on_kelma and _SYNC_DIALOG is not None else None
     server_action = menu.addAction("Sync server…") if on_kelma else None
     redownload = menu.addAction("Delete and redownload media…") if on_kelma else None
@@ -2031,7 +2074,7 @@ def _sync_summary(result) -> str:
         for part in (result.notes, result.cards, result.reviews)
         for attr in ("pushed", "pulled")
     ) + int(result.media.uploaded or 0) + int(result.media.downloaded or 0)
-    if not moved:
+    if not moved and result.media.storage_full is None:
         return "Kelma: up to date"
     pieces = []
     for label, part in (("card", result.cards), ("note", result.notes), ("review", result.reviews)):
@@ -2041,7 +2084,10 @@ def _sync_summary(result) -> str:
     media = int(result.media.uploaded or 0) + int(result.media.downloaded or 0)
     if media:
         pieces.append(f"{media} media file{'' if media == 1 else 's'}")
-    return "Kelma synced: " + ", ".join(pieces)
+    summary = "Kelma synced: " + ", ".join(pieces) if pieces else "Kelma: up to date"
+    if result.media.storage_full is not None:
+        summary += " · KelmaSync storage is full: new media waits. Click Sync for details."
+    return summary
 
 
 def _v2_sync_kelma() -> None:
@@ -2151,7 +2197,10 @@ def _v2_sync_kelma() -> None:
             f"daily limits {result.reviews.study_days_pushed}/{result.reviews.study_days_applied}, "
             f"media {result.media.uploaded}/{result.media.downloaded}."
         )
-        finish(msg, ok=True, note=_sync_summary(result))
+        full = result.media.storage_full
+        if full is not None:
+            msg += " " + full.message
+        finish(msg, ok=full is None, note=_sync_summary(result))
 
     try:
         mw.taskman.run_in_background(_work, _done, uses_collection=True)
@@ -2347,6 +2396,8 @@ def setup() -> None:
     steps.insert(1, ("Kelma profile", _ensure_kelma_profile))
     steps.append(("profile tracking", _install_profile_tracking))
     steps.append(("Kelma daily limits", _install_kelma_queue_rules))
+    steps.append(("FSRS-7 re-dating", _install_fsrs7_redate))
+    steps.append(("Card prerequisites", _install_prerequisites))
     steps.append(("sync spinner", lambda: gui_hooks.top_toolbar_did_redraw.append(_keep_spinner_after_redraw)))
     steps.append(("old dual-sync copies", _install_legacy_copy_check))
 
