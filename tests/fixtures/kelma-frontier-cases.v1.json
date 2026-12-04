@@ -1,0 +1,211 @@
+{
+  "format": "kelma-frontier-cases",
+  "version": 1,
+  "about": [
+    "Shared fixture for card prerequisites (DESIGN-frontier.md section 1). Byte-identical copies live in kelma_sync_2, kelma-review, anki_ai_frontend, kelma-immersion and kelma-anki-plugin; each tests its frontier function against every case.",
+    "A card is 'note:ord' (split at the last colon). A link [P, C] says card P is a prerequisite of card C.",
+    "Card fields: answer = none (never answered, or reset since) | again | pass (Hard, Good or Easy), default none; suspended, default false; deck_on = the card's deck has prerequisites switched on, default true. A card named in a link but missing from cards no longer exists.",
+    "Rule: ignored(P) = P missing or suspended. ok(P) = ignored(P) or (not waiting(P) and answer(P) = pass). waiting(C) = C exists, is not suspended, deck_on(C), and some link P -> C has not ok(P). Links inside a cycle (a strongly connected component, self links included) are ignored.",
+    "Expected: every waiting card with its blockers (the prerequisites that are not ok), sorted by note then ord. A blocker's reason: waiting (it waits itself; this wins), new (answer none) or again. Cards not listed are not waiting."
+  ],
+  "cases": [
+    {
+      "name": "the slide: amino acids, an aldehyde and furfural",
+      "cards": [
+        {"card": "amine:0", "answer": "pass"},
+        {"card": "carboxylic:0", "answer": "pass"},
+        {"card": "aldehyde:0", "answer": "again"},
+        {"card": "carboxylic-cloze:0", "answer": "pass"},
+        {"card": "aldehyde-cloze:0", "answer": "pass"},
+        {"card": "amino-acid:0", "answer": "pass"},
+        {"card": "amino-acid:1", "answer": "again"},
+        {"card": "furfural-cloze:0"},
+        {"card": "amino-acid-draw:0", "answer": "pass"},
+        {"card": "furfural-draw:0"},
+        {"card": "lysine:0"}
+      ],
+      "links": [
+        ["carboxylic-cloze:0", "carboxylic:0"],
+        ["aldehyde-cloze:0", "carboxylic:0"],
+        ["aldehyde-cloze:0", "aldehyde:0"],
+        ["carboxylic-cloze:0", "aldehyde:0"],
+        ["amine:0", "amino-acid:0"],
+        ["carboxylic:0", "amino-acid:1"],
+        ["aldehyde:0", "furfural-cloze:0"],
+        ["amino-acid:0", "amino-acid-draw:0"],
+        ["amino-acid:1", "amino-acid-draw:0"],
+        ["furfural-cloze:0", "furfural-draw:0"],
+        ["amino-acid-draw:0", "lysine:0"]
+      ],
+      "waiting": {
+        "amino-acid-draw:0": [{"card": "amino-acid:1", "reason": "again"}],
+        "furfural-cloze:0": [{"card": "aldehyde:0", "reason": "again"}],
+        "furfural-draw:0": [{"card": "furfural-cloze:0", "reason": "waiting"}],
+        "lysine:0": [{"card": "amino-acid-draw:0", "reason": "waiting"}]
+      }
+    },
+    {
+      "name": "no links: nothing waits",
+      "cards": [{"card": "a:0"}, {"card": "b:0", "answer": "again"}],
+      "links": [],
+      "waiting": {}
+    },
+    {
+      "name": "a new chain unlocks one step at a time",
+      "cards": [{"card": "a:0"}, {"card": "b:0"}, {"card": "c:0"}],
+      "links": [["a:0", "b:0"], ["b:0", "c:0"]],
+      "waiting": {
+        "b:0": [{"card": "a:0", "reason": "new"}],
+        "c:0": [{"card": "b:0", "reason": "waiting"}]
+      }
+    },
+    {
+      "name": "the first step passed: the second unlocks, the third waits for it",
+      "cards": [{"card": "a:0", "answer": "pass"}, {"card": "b:0"}, {"card": "c:0"}],
+      "links": [["a:0", "b:0"], ["b:0", "c:0"]],
+      "waiting": {
+        "c:0": [{"card": "b:0", "reason": "new"}]
+      }
+    },
+    {
+      "name": "transitive lapse: failing the base holds back everything above it",
+      "cards": [{"card": "a:0", "answer": "again"}, {"card": "b:0", "answer": "pass"}, {"card": "c:0", "answer": "pass"}],
+      "links": [["a:0", "b:0"], ["b:0", "c:0"]],
+      "waiting": {
+        "b:0": [{"card": "a:0", "reason": "again"}],
+        "c:0": [{"card": "b:0", "reason": "waiting"}]
+      }
+    },
+    {
+      "name": "all prerequisites passed: the composite is active",
+      "cards": [{"card": "a:0", "answer": "pass"}, {"card": "b:0", "answer": "pass"}, {"card": "c:0", "answer": "again"}],
+      "links": [["a:0", "c:0"], ["b:0", "c:0"]],
+      "waiting": {}
+    },
+    {
+      "name": "several blockers, sorted by note then ord",
+      "cards": [
+        {"card": "z:0", "answer": "again"},
+        {"card": "m:10"},
+        {"card": "m:2", "answer": "again"},
+        {"card": "m:1", "answer": "pass"},
+        {"card": "target:0"}
+      ],
+      "links": [["z:0", "target:0"], ["m:10", "target:0"], ["m:2", "target:0"], ["m:1", "target:0"]],
+      "waiting": {
+        "target:0": [
+          {"card": "m:2", "reason": "again"},
+          {"card": "m:10", "reason": "new"},
+          {"card": "z:0", "reason": "again"}
+        ]
+      }
+    },
+    {
+      "name": "diamond: one unmet branch is enough",
+      "cards": [{"card": "a:0", "answer": "pass"}, {"card": "b:0", "answer": "pass"}, {"card": "c:0"}, {"card": "d:0"}],
+      "links": [["a:0", "b:0"], ["a:0", "c:0"], ["b:0", "d:0"], ["c:0", "d:0"]],
+      "waiting": {
+        "d:0": [{"card": "c:0", "reason": "new"}]
+      }
+    },
+    {
+      "name": "a suspended prerequisite is ignored",
+      "cards": [{"card": "a:0", "answer": "again", "suspended": true}, {"card": "b:0"}, {"card": "c:0", "answer": "pass"}],
+      "links": [["a:0", "b:0"], ["c:0", "b:0"]],
+      "waiting": {}
+    },
+    {
+      "name": "a suspended card never waits, and is ignored as a prerequisite",
+      "cards": [{"card": "a:0"}, {"card": "b:0", "suspended": true}, {"card": "c:0"}],
+      "links": [["a:0", "b:0"], ["b:0", "c:0"]],
+      "waiting": {}
+    },
+    {
+      "name": "a deleted prerequisite is ignored; a deleted dependent is not listed",
+      "cards": [{"card": "b:0"}, {"card": "c:0", "answer": "again"}],
+      "links": [["gone:0", "b:0"], ["c:0", "gone-too:0"]],
+      "waiting": {}
+    },
+    {
+      "name": "a cycle is ignored; links into and out of it still count",
+      "cards": [
+        {"card": "a:0", "answer": "pass"},
+        {"card": "b:0"},
+        {"card": "c:0"},
+        {"card": "d:0"},
+        {"card": "e:0"}
+      ],
+      "links": [["a:0", "b:0"], ["b:0", "c:0"], ["c:0", "a:0"], ["d:0", "a:0"], ["b:0", "e:0"]],
+      "waiting": {
+        "a:0": [{"card": "d:0", "reason": "new"}],
+        "e:0": [{"card": "b:0", "reason": "new"}]
+      }
+    },
+    {
+      "name": "a self link is ignored",
+      "cards": [{"card": "a:0"}],
+      "links": [["a:0", "a:0"]],
+      "waiting": {}
+    },
+    {
+      "name": "siblings: one card of a note before another",
+      "cards": [{"card": "note:0"}, {"card": "note:1"}, {"card": "note:2", "answer": "pass"}],
+      "links": [["note:0", "note:1"], ["note:2", "note:0"]],
+      "waiting": {
+        "note:1": [{"card": "note:0", "reason": "new"}]
+      }
+    },
+    {
+      "name": "a reviewed dependent waits again when its prerequisite lapses",
+      "cards": [{"card": "base:0", "answer": "again"}, {"card": "built-on:0", "answer": "pass"}],
+      "links": [["base:0", "built-on:0"]],
+      "waiting": {
+        "built-on:0": [{"card": "base:0", "reason": "again"}]
+      }
+    },
+    {
+      "name": "deck switched off: its cards never wait",
+      "cards": [{"card": "a:0", "answer": "again"}, {"card": "b:0", "deck_on": false}],
+      "links": [["a:0", "b:0"]],
+      "waiting": {}
+    },
+    {
+      "name": "deck switched off: its cards still count as prerequisites through their answers",
+      "cards": [
+        {"card": "a:0"},
+        {"card": "off-passed:0", "answer": "pass", "deck_on": false},
+        {"card": "off-failed:0", "answer": "again", "deck_on": false},
+        {"card": "c:0"},
+        {"card": "d:0"}
+      ],
+      "links": [["a:0", "off-passed:0"], ["a:0", "off-failed:0"], ["off-passed:0", "c:0"], ["off-failed:0", "d:0"]],
+      "waiting": {
+        "d:0": [{"card": "off-failed:0", "reason": "again"}]
+      }
+    },
+    {
+      "name": "the dependent's deck decides: a prerequisite in an off deck still holds back a card in an on deck",
+      "cards": [{"card": "off:0", "deck_on": false}, {"card": "on:0"}],
+      "links": [["off:0", "on:0"]],
+      "waiting": {
+        "on:0": [{"card": "off:0", "reason": "new"}]
+      }
+    },
+    {
+      "name": "the same link written twice counts once",
+      "cards": [{"card": "a:0"}, {"card": "b:0"}],
+      "links": [["a:0", "b:0"], ["a:0", "b:0"]],
+      "waiting": {
+        "b:0": [{"card": "a:0", "reason": "new"}]
+      }
+    },
+    {
+      "name": "notes whose names contain colons split at the last colon",
+      "cards": [{"card": "x:y:0"}, {"card": "x:y:1"}],
+      "links": [["x:y:0", "x:y:1"]],
+      "waiting": {
+        "x:y:1": [{"card": "x:y:0", "reason": "new"}]
+      }
+    }
+  ]
+}

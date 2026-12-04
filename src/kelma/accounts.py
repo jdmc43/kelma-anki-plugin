@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .kelma_sync_v2.portable_files import replace_with_retry
+
 ANKIWEB = "ankiweb"
 KELMA = "kelma"
 PROVIDERS = (ANKIWEB, KELMA)
@@ -67,7 +69,7 @@ def save_registry(base: str | os.PathLike[str], records: dict[str, str]) -> None
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
+        replace_with_retry(temporary, path)
     finally:
         try:
             os.unlink(temporary)
