@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from .portable_files import replace_with_retry
 
 
 def state_path_for(col: Collection) -> Path:  # type: ignore[name-defined]
@@ -46,8 +47,12 @@ def load_state(col: Collection) -> dict[str, Any]:  # type: ignore[name-defined]
 
 
 def save_state(col: Collection, state: dict[str, Any]) -> None:  # type: ignore[name-defined]
+    # Write-then-replace: a crash or a locked file mid-write must never leave a
+    # truncated snapshot behind (it drives deletion detection).
     path = state_path_for(col)
-    path.write_text(json.dumps(state, indent=2), "utf-8")
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(state, indent=2), "utf-8")
+    replace_with_retry(temporary, path)
 
 
 def build_state(
