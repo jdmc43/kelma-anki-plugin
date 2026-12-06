@@ -3,15 +3,24 @@
 A float port of open-spaced-repetition/fsrs-rs v7.0.0 ``src/model_v7.rs`` and
 the review step of ``src/model.rs`` (BSD-3-Clause, Copyright (c) 2023, Open
 Spaced Repetition; see THIRD_PARTY_NOTICES.md), plus Kelma's scheduling policy
-``kelma-fsrs7-policy`` v1. It follows KelmaSync's Go ``Scheduler7``
-operation for operation; ``tests/fixtures/fsrs-rs-7.0.0-vectors.json`` (shared
-byte-for-byte with KelmaSync, Kelma Review and the web) pins it.
+``kelma-fsrs7-policy`` v3. It follows KelmaSync's Go ``Scheduler7``
+operation for operation; ``tests/fixtures/fsrs-rs-7.0.0-vectors.json``,
+``tests/fixtures/kelma-fsrs7-policy-v2-vectors.json`` and
+``tests/fixtures/kelma-fsrs7-policy-v3-vectors.json`` (shared byte-for-byte
+with KelmaSync, Kelma Review and the web) pin it.
 
-Policy: memory advances with the elapsed time in fractional days, so
-same-day reviews count; an interval that rounds (half to even) to at least a
-day is a Review interval of that many days; shorter ones stay Learning (or
-Relearning after Review), due after the interval in whole minutes, no sooner
-than the first learning/relearning step (60 s when there are none).
+Policy: memory advances with the elapsed time in fractional days on every
+answer, so same-day reviews count. New and forgotten cards go through the
+learning and relearning steps exactly as Anki and FSRS-6 do (``learning_step``);
+a card that leaves its steps, and a review answered Hard, Good or Easy, is a
+Review due after the interval rounded (half to even) to whole days, at least
+one. With no steps for its phase, FSRS-7 picks short delays itself: an interval
+that rounds to at least a day is a Review interval; shorter ones stay Learning
+(or Relearning after Review), due after the interval in whole minutes, at least
+60 s. An answer given before the account switched to FSRS-7
+(``Config.switched_at_ms``, v2) can't leave a card short-term: it is a Review
+due one day later instead. ``Config.policy_version`` 1 or 2 reproduces the
+older policies, which use the first step only as a minimum delay.
 """
 from __future__ import annotations
 
@@ -19,7 +28,7 @@ import math
 from dataclasses import dataclass, replace
 from typing import Iterable, Optional, Sequence
 
-POLICY_VERSION = 1
+POLICY_VERSION = 3
 
 DEFAULT_PARAMETERS: tuple[float, ...] = (
     0.1104, 2.2395, 3.9221, 11.7841, 6.1686, 0.6457, 3.6807, 1.9795, 0.0, 1.3826, 0.7024, 0.5999,
@@ -228,6 +237,7 @@ class Card:
     due_at_ms: int
     last_review_ms: int
     interval_days: float  # unrounded model interval, before the maximum interval
+    step: Optional[int] = None  # the learning or relearning step, while the card is in its steps
 
 
 @dataclass(frozen=True)
@@ -237,16 +247,43 @@ class Config:
     learning_steps_seconds: tuple[int, ...] = (60, 600)
     relearning_steps_seconds: tuple[int, ...] = (600,)
     maximum_interval: int = 36_500
+    # When the account switched to FSRS-7 (KelmaSync's fsrs7_switched_at_ms); None = unknown.
+    switched_at_ms: Optional[int] = None
+    policy_version: int = POLICY_VERSION
+
+
+def learning_step(step: int, rating: int, steps_seconds: Sequence[int]) -> Optional[tuple[int, int]]:
+    """(next step, delay in ms) through Anki-style learning steps, or None when the card graduates.
+
+    Again restarts the steps; Hard repeats the step (on the first step: halfway
+    to the second, or 1.5 times a lone step); Good moves on; Easy graduates. A
+    step past the end of the list (the steps were shortened) graduates unless
+    the answer is Again.
+    """
+    steps = [seconds * 1000 for seconds in steps_seconds]
+    if not steps or (step >= len(steps) and rating != 1):
+        return None
+    if rating == 1:
+        return 0, steps[0]
+    if rating == 2:
+        if step > 0:
+            return step, steps[step]
+        return 0, steps[0] * 3 // 2 if len(steps) == 1 else (steps[0] + steps[1]) // 2
+    if rating == 3 and step + 1 < len(steps):
+        return step + 1, steps[step + 1]
+    return None
 
 
 class Scheduler:
-    """FSRS-7 with kelma-fsrs7-policy v1."""
+    """FSRS-7 with kelma-fsrs7-policy v3."""
 
     def __init__(self, config: Config = Config()) -> None:
         if not 0 < config.desired_retention <= 1:
             raise ValueError("desired retention must be in (0, 1]")
         if not 1 <= config.maximum_interval <= 36_500:
             raise ValueError("maximum interval must be in [1, 36500]")
+        if not 1 <= config.policy_version <= POLICY_VERSION:
+            raise ValueError(f"unknown FSRS-7 policy v{config.policy_version}")
         self.config = config
         self.model = Model(config.parameters)
 
@@ -255,18 +292,32 @@ class Scheduler:
             raise ValueError(f"invalid rating {rating}")
         if card is None:
             memory = self.model.initial_memory(rating)
-            previous_state = LEARNING
+            previous_state, previous_step = LEARNING, 0
         else:
             elapsed = max((reviewed_at_ms - card.last_review_ms) / DAY_MS, 0.0)
             memory = self.model.next_memory(card.memory, elapsed, rating)
-            previous_state = card.state
+            previous_state, previous_step = card.state, card.step
         raw = self.model.interval(memory, self.config.desired_retention)
         interval = min(raw, float(self.config.maximum_interval))
         days = round_half_even(interval)
-        if days >= 1:
-            return Card(REVIEW, memory, reviewed_at_ms + int(days) * DAY_MS, reviewed_at_ms, raw)
         relearning = previous_state in (REVIEW, RELEARNING)
         steps = self.config.relearning_steps_seconds if relearning else self.config.learning_steps_seconds
+        graduated = Card(REVIEW, memory, reviewed_at_ms + max(int(days), 1) * DAY_MS, reviewed_at_ms, raw)
+        switched_at = self.config.switched_at_ms
+        if switched_at is not None and reviewed_at_ms < switched_at:
+            return graduated
+        if steps and self.config.policy_version >= 3:
+            if previous_state == REVIEW:
+                if rating != 1:
+                    return graduated
+                return Card(RELEARNING, memory, reviewed_at_ms + steps[0] * 1000, reviewed_at_ms, raw, step=0)
+            moved = learning_step(previous_step or 0, rating, steps)
+            if moved is None:
+                return graduated
+            return Card(previous_state, memory, reviewed_at_ms + moved[1], reviewed_at_ms, raw, step=moved[0])
+        if days >= 1:
+            return graduated
+        # Policy v1 and v2 use the first step as the floor; v3 gets here only without steps.
         floor_ms = (steps[0] if steps else 60) * 1000
         delay_ms = max(int(round_half_even(interval * 1440)) * 60_000, floor_ms)
         return Card(RELEARNING if relearning else LEARNING, memory, reviewed_at_ms + delay_ms, reviewed_at_ms, raw)

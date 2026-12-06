@@ -5,6 +5,11 @@ in the Kelma profile is re-dated right after the answer from its review history
 with ``kelma.fsrs7``, the same FSRS-7 KelmaSync runs. The next sync replaces it
 with KelmaSync's own date, which matches. Under FSRS-6 nothing here runs and
 Anki schedules exactly as before.
+
+A card still in its learning or relearning steps keeps Anki's own step: FSRS-7
+follows the same steps (the profile's, which the add-on gives Anki's presets),
+so only the graduation date, and FSRS-7's own short delays when there are no
+steps, need re-dating.
 """
 from __future__ import annotations
 
@@ -27,6 +32,7 @@ def scheduler_for(settings: dict[str, Any]) -> fsrs7.Scheduler:
         learning_steps_seconds=tuple(int(value) for value in settings.get("learning_steps_seconds") or ()),
         relearning_steps_seconds=tuple(int(value) for value in settings.get("relearning_steps_seconds") or ()),
         maximum_interval=int(settings.get("maximum_interval", 36500) or 36500),
+        switched_at_ms=int(settings["switched_at_ms"]) if settings.get("switched_at_ms") else None,
     ))
 
 
@@ -74,8 +80,8 @@ def schedule_card(col, card) -> Optional[dict[str, int]]:
     if not history:
         return None
     result = scheduler_for(settings).replay(history)
-    if result is None:
-        return None
+    if result is None or result.step is not None:
+        return None  # nothing to replay, or still in its steps: Anki's own step stands
     return card_fields(result, history[-1][0], col.sched.today, int(card.ivl or 0))
 
 

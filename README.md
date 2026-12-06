@@ -259,7 +259,13 @@ Kelma Review; the KelmaSync menu shows it ("Scheduler: FSRS-7"). Under FSRS-6
 under FSRS-7 the add-on re-dates each card answered in the Kelma profile right
 after the answer, from the card's review history, with the same FSRS-7
 KelmaSync runs (`kelma/fsrs7.py`, a port of fsrs-rs v7.0.0 checked against the
-shared golden vectors). One Undo reverts the answer and the re-date together.
+shared golden vectors). FSRS-7 follows the account's learning and relearning
+steps (policy v3), so a card still in its steps keeps Anki's own step; the
+add-on re-dates it when it graduates (to FSRS-7's interval) and, without steps,
+FSRS-7's own short delays. Like KelmaSync, answers given before the account
+switched to FSRS-7 can't leave a card in learning (policy v2: a Review due a
+day later instead), so a switch doesn't turn old cards into learning cards.
+One Undo reverts the answer and the re-date together.
 Anki's answer buttons still preview its FSRS-6 intervals; the next sync brings
 KelmaSync's dates, which match the re-dated ones.
 
