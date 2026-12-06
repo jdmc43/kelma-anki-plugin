@@ -103,6 +103,20 @@ class Fsrs7RedateTest(unittest.TestCase):
         self.assertEqual(fsrs7.RELEARNING, expected.state)
         self.assertEqual((3, 1, expected.due_at_ms // 1000, 1001, 3), (card.type, card.queue, card.due, card.left, card.ivl))
 
+    def test_answers_before_the_switch_to_fsrs7_never_leave_a_card_in_learning(self) -> None:
+        # Again three weeks before the account switched to FSRS-7: a one-day Review, not relearning.
+        scheduler_settings.apply_profile(self.col, profile("fsrs-7", fsrs7_switched_at_ms=BASE + 31 * DAY_MS,
+                                                           config_hash="hash-fsrs-7-v2"))
+        self.assertEqual(BASE + 31 * DAY_MS, scheduler_settings.fsrs7_settings(self.col)["switched_at_ms"])
+        self.col.revlog = [(BASE, 3, 0), (BASE + 30 * DAY_MS, 1, 1)]
+        fsrs7_redate.redate_answered_card(self.col, 7)
+        card = self.col.cards[7]
+        self.assertEqual((2, 2, 1000 + 1, 1), (card.type, card.queue, card.due, card.ivl))
+        # An answer after the switch follows FSRS-7.
+        self.col.revlog.append((BASE + 32 * DAY_MS, 1, 1))
+        fsrs7_redate.redate_answered_card(self.col, 7)
+        self.assertEqual((3, 1), (self.col.cards[7].type, self.col.cards[7].queue))
+
     def test_history_starts_after_the_synchronized_reset_or_a_local_forget(self) -> None:
         rows = [(1, 3, 0), (2, 3, 1), (3, 0, 4), (4, 1, 0), (5, 0, 5), (6, 3, 0)]
         self.assertEqual([(4, 1), (6, 3)], fsrs7_redate.replay_history(rows))
