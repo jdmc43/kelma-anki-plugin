@@ -27,6 +27,7 @@ def scheduler_for(settings: dict[str, Any]) -> fsrs7.Scheduler:
         learning_steps_seconds=tuple(int(value) for value in settings.get("learning_steps_seconds") or ()),
         relearning_steps_seconds=tuple(int(value) for value in settings.get("relearning_steps_seconds") or ()),
         maximum_interval=int(settings.get("maximum_interval", 36500) or 36500),
+        switched_at_ms=int(settings["switched_at_ms"]) if settings.get("switched_at_ms") else None,
     ))
 
 
