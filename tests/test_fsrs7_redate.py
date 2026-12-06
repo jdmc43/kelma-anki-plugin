@@ -94,13 +94,25 @@ class Fsrs7RedateTest(unittest.TestCase):
         days = round((expected.due_at_ms - (BASE + 600_000)) / DAY_MS)
         self.assertEqual((2, 2, 1000 + days, days, 0), (card.type, card.queue, card.due, card.ivl, card.left))
 
-    def test_a_lapse_goes_to_relearning_with_a_minute_delay(self) -> None:
+    def test_cards_in_their_steps_keep_ankis_own_step(self) -> None:
+        # FSRS-7 follows the same learning and relearning steps (policy v3): only graduation is re-dated.
         scheduler_settings.apply_profile(self.col, profile("fsrs-7"))
-        self.col.revlog = [(BASE, 3, 0), (BASE + 30 * DAY_MS, 1, 1)]
+        before = vars(self.col.cards[7]).copy()
+        self.col.revlog = [(BASE, 1, 0)]
+        self.assertFalse(fsrs7_redate.redate_answered_card(self.col, 7), "a new card in its first step")
+        self.col.revlog = [(BASE, 3, 0), (BASE + 600_000, 3, 0), (BASE + 30 * DAY_MS, 1, 1)]
+        self.assertFalse(fsrs7_redate.redate_answered_card(self.col, 7), "a lapse in its relearning step")
+        self.assertEqual(before, vars(self.col.cards[7]))
+        self.assertEqual([], self.col.updated)
+
+    def test_without_relearning_steps_a_lapse_gets_fsrs7s_own_short_delay(self) -> None:
+        scheduler_settings.apply_profile(self.col, profile("fsrs-7", relearning_steps_seconds=[]))
+        self.col.revlog = [(BASE, 3, 0), (BASE + 600_000, 3, 0), (BASE + 30 * DAY_MS, 1, 1)]
         fsrs7_redate.redate_answered_card(self.col, 7)
         card = self.col.cards[7]
-        expected = fsrs7.Scheduler().replay([(BASE, 3), (BASE + 30 * DAY_MS, 1)])
-        self.assertEqual(fsrs7.RELEARNING, expected.state)
+        expected = fsrs7.Scheduler(fsrs7.Config(relearning_steps_seconds=())).replay(
+            [(BASE, 3), (BASE + 600_000, 3), (BASE + 30 * DAY_MS, 1)])
+        self.assertEqual((fsrs7.RELEARNING, None), (expected.state, expected.step))
         self.assertEqual((3, 1, expected.due_at_ms // 1000, 1001, 3), (card.type, card.queue, card.due, card.left, card.ivl))
 
     def test_answers_before_the_switch_to_fsrs7_never_leave_a_card_in_learning(self) -> None:
@@ -112,10 +124,9 @@ class Fsrs7RedateTest(unittest.TestCase):
         fsrs7_redate.redate_answered_card(self.col, 7)
         card = self.col.cards[7]
         self.assertEqual((2, 2, 1000 + 1, 1), (card.type, card.queue, card.due, card.ivl))
-        # An answer after the switch follows FSRS-7.
+        # An answer after the switch follows FSRS-7: Again starts the relearning steps, Anki's own step.
         self.col.revlog.append((BASE + 32 * DAY_MS, 1, 1))
-        fsrs7_redate.redate_answered_card(self.col, 7)
-        self.assertEqual((3, 1), (self.col.cards[7].type, self.col.cards[7].queue))
+        self.assertFalse(fsrs7_redate.redate_answered_card(self.col, 7))
 
     def test_history_starts_after_the_synchronized_reset_or_a_local_forget(self) -> None:
         rows = [(1, 3, 0), (2, 3, 1), (3, 0, 4), (4, 1, 0), (5, 0, 5), (6, 3, 0)]
