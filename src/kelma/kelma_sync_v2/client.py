@@ -118,9 +118,11 @@ class V2Client:
         return self._json("GET", "/v2/study-day-policy", None) or {}
 
     # Algorithms the add-on schedules: FSRS-6 natively in Anki, FSRS-7 by
-    # re-dating each answered card (kelma.fsrs7). KelmaSync shows clients that
-    # don't list the account's algorithm an FSRS-6 view.
-    SCHEDULER_ALGORITHMS = "fsrs-6,fsrs-7"
+    # re-dating each answered card (kelma.fsrs7), with its spread due dates
+    # (fsrs-7-fuzz, policy v4). KelmaSync shows clients that don't list the
+    # account's algorithm an FSRS-6 view, and spreading off to those without
+    # fsrs-7-fuzz.
+    SCHEDULER_ALGORITHMS = "fsrs-6,fsrs-7,fsrs-7-fuzz"
 
     def scheduler_profile(self) -> dict[str, Any]:
         """The account FSRS profile and the server projection queue counts."""

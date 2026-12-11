@@ -75,6 +75,8 @@ def _remember_algorithm(col, profile: dict[str, Any]) -> None:
             "maximum_interval": int(profile.get("maximum_interval", 36500) or 36500),
             # When the account switched to FSRS-7 (policy v2); none from older servers.
             "switched_at_ms": int(profile.get("fsrs7_switched_at_ms") or 0) or None,
+            # When the account turned "Spread out due dates" on (policy v4); none when off.
+            "fuzz_since_ms": int(profile.get("fuzzing_since_ms") or 0) or None if profile.get("enable_fuzzing") else None,
         })
         col.set_config(ALGORITHM_KEY, "fsrs-7")
     else:

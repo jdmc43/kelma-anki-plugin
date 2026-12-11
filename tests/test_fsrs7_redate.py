@@ -128,6 +128,22 @@ class Fsrs7RedateTest(unittest.TestCase):
         self.col.revlog.append((BASE + 32 * DAY_MS, 1, 1))
         self.assertFalse(fsrs7_redate.redate_answered_card(self.col, 7))
 
+    def test_spread_due_dates_apply_to_answers_given_since_the_account_turned_them_on(self) -> None:
+        since = BASE + 10 * DAY_MS
+        scheduler_settings.apply_profile(self.col, profile(
+            "fsrs-7", enable_fuzzing=True, fuzzing_since_ms=since, config_hash="hash-fsrs-7-spread"))
+        self.assertEqual(since, scheduler_settings.fsrs7_settings(self.col)["fuzz_since_ms"])
+        history = [(BASE, 3), (BASE + 600_000, 3), (BASE + 4 * DAY_MS, 3), (BASE + 30 * DAY_MS, 3)]
+        self.col.revlog = [(at, rating, 1) for at, rating in history]
+        fsrs7_redate.redate_answered_card(self.col, 7)
+        expected = fsrs7.Scheduler(fsrs7.Config(fuzz_since_ms=since)).replay(history)
+        self.assertNotEqual(fsrs7.Scheduler().replay(history).due_at_ms, expected.due_at_ms, "the last answer is spread")
+        days = (expected.due_at_ms - history[-1][0]) // fsrs7.DAY_MS
+        self.assertEqual((1000 + days, days), (self.col.cards[7].due, self.col.cards[7].ivl))
+        scheduler_settings.apply_profile(self.col, profile(
+            "fsrs-7", enable_fuzzing=False, fuzzing_since_ms=since, config_hash="hash-fsrs-7-plain"))
+        self.assertIsNone(scheduler_settings.fsrs7_settings(self.col)["fuzz_since_ms"], "off: nothing is spread")
+
     def test_history_starts_after_the_synchronized_reset_or_a_local_forget(self) -> None:
         rows = [(1, 3, 0), (2, 3, 1), (3, 0, 4), (4, 1, 0), (5, 0, 5), (6, 3, 0)]
         self.assertEqual([(4, 1), (6, 3)], fsrs7_redate.replay_history(rows))
