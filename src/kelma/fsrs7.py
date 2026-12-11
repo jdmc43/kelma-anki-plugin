@@ -3,10 +3,11 @@
 A float port of open-spaced-repetition/fsrs-rs v7.0.0 ``src/model_v7.rs`` and
 the review step of ``src/model.rs`` (BSD-3-Clause, Copyright (c) 2023, Open
 Spaced Repetition; see THIRD_PARTY_NOTICES.md), plus Kelma's scheduling policy
-``kelma-fsrs7-policy`` v3. It follows KelmaSync's Go ``Scheduler7``
+``kelma-fsrs7-policy`` v4. It follows KelmaSync's Go ``Scheduler7``
 operation for operation; ``tests/fixtures/fsrs-rs-7.0.0-vectors.json``,
-``tests/fixtures/kelma-fsrs7-policy-v2-vectors.json`` and
-``tests/fixtures/kelma-fsrs7-policy-v3-vectors.json`` (shared byte-for-byte
+``tests/fixtures/kelma-fsrs7-policy-v2-vectors.json``,
+``tests/fixtures/kelma-fsrs7-policy-v3-vectors.json`` and
+``tests/fixtures/kelma-fsrs7-policy-v4-vectors.json`` (shared byte-for-byte
 with KelmaSync, Kelma Review and the web) pin it.
 
 Policy: memory advances with the elapsed time in fractional days on every
@@ -19,7 +20,9 @@ that rounds to at least a day is a Review interval; shorter ones stay Learning
 (or Relearning after Review), due after the interval in whole minutes, at least
 60 s. An answer given before the account switched to FSRS-7
 (``Config.switched_at_ms``, v2) can't leave a card short-term: it is a Review
-due one day later instead. ``Config.policy_version`` 1 or 2 reproduces the
+due one day later instead. With "Spread out due dates" on (``Config.fuzz_since_ms``,
+v4), an answer given since then that makes the card a Review is due after
+``fuzzed_days`` of its whole days. ``Config.policy_version`` 1 or 2 reproduces the
 older policies, which use the first step only as a minimum delay.
 """
 from __future__ import annotations
@@ -28,7 +31,7 @@ import math
 from dataclasses import dataclass, replace
 from typing import Iterable, Optional, Sequence
 
-POLICY_VERSION = 3
+POLICY_VERSION = 4
 
 DEFAULT_PARAMETERS: tuple[float, ...] = (
     0.1104, 2.2395, 3.9221, 11.7841, 6.1686, 0.6457, 3.6807, 1.9795, 0.0, 1.3826, 0.7024, 0.5999,
@@ -250,6 +253,39 @@ class Config:
     # When the account switched to FSRS-7 (KelmaSync's fsrs7_switched_at_ms); None = unknown.
     switched_at_ms: Optional[int] = None
     policy_version: int = POLICY_VERSION
+    # When the account turned "Spread out due dates" on (KelmaSync's fuzzing_since_ms); None = off.
+    fuzz_since_ms: Optional[int] = None
+
+
+_MASK64 = (1 << 64) - 1
+
+
+def _splitmix64(value: int) -> int:
+    """SplitMix64 (one step), modulo 2^64."""
+    z = (value + 0x9E3779B97F4A7C15) & _MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return z ^ (z >> 31)
+
+
+def fuzzed_days(days: int, maximum_interval: int, previous_answer_ms: int) -> int:
+    """Policy v4's spread of a Review interval of ``days`` whole days, as every port computes it.
+
+    The standard FSRS ranges (±15% up to a week, ±10% to 20 days, ±5% beyond,
+    plus a day) and a draw seeded with the card's previous answer (epoch ms; 0
+    for its first), known before the answer, so the apps agree to the day.
+    """
+    if days < 3:
+        return days
+    d = float(days)
+    delta = 1.0 + 0.15 * max(min(d, 7.0) - 2.5, 0.0)
+    delta += 0.10 * max(min(d, 20.0) - 7.0, 0.0)
+    delta += 0.05 * max(d - 20.0, 0.0)
+    low = max(2, math.floor(d - delta + 0.5))
+    high = min(math.floor(d + delta + 0.5), maximum_interval)
+    low = min(low, high)
+    unit = (_splitmix64(previous_answer_ms & _MASK64) >> 11) / float(1 << 53)
+    return low + math.floor(unit * (high - low + 1))
 
 
 def learning_step(step: int, rating: int, steps_seconds: Sequence[int]) -> Optional[tuple[int, int]]:
@@ -275,7 +311,7 @@ def learning_step(step: int, rating: int, steps_seconds: Sequence[int]) -> Optio
 
 
 class Scheduler:
-    """FSRS-7 with kelma-fsrs7-policy v3."""
+    """FSRS-7 with kelma-fsrs7-policy v4."""
 
     def __init__(self, config: Config = Config()) -> None:
         if not 0 < config.desired_retention <= 1:
@@ -288,6 +324,17 @@ class Scheduler:
         self.model = Model(config.parameters)
 
     def review(self, card: Optional[Card], rating: int, reviewed_at_ms: int) -> Card:
+        result = self._place(card, rating, reviewed_at_ms)
+        fuzz_since = self.config.fuzz_since_ms
+        if (result.state == REVIEW and self.config.policy_version >= 4 and fuzz_since is not None
+                and reviewed_at_ms >= fuzz_since):
+            days = (result.due_at_ms - reviewed_at_ms) // DAY_MS
+            previous = card.last_review_ms if card is not None else 0
+            spread = fuzzed_days(days, self.config.maximum_interval, previous)
+            return replace(result, due_at_ms=reviewed_at_ms + spread * DAY_MS)
+        return result
+
+    def _place(self, card: Optional[Card], rating: int, reviewed_at_ms: int) -> Card:
         if rating not in (1, 2, 3, 4):
             raise ValueError(f"invalid rating {rating}")
         if card is None:

@@ -22,6 +22,9 @@ V2_SHA256 = "c7f44aaceba0eb8efa9909e7d5811c2370c36c19b5efdc19712994552c3f735e"
 # kelma-fsrs7-policy v3 (the learning steps), from the same generator.
 V3_FIXTURE = Path(__file__).parent / "fixtures" / "kelma-fsrs7-policy-v3-vectors.json"
 V3_SHA256 = "4a137ea203057c5e10261e7b782019016d785259d60e040f1bc4fe0b3e5f059b"
+# kelma-fsrs7-policy v4 ("Spread out due dates"), from the same generator.
+V4_FIXTURE = Path(__file__).parent / "fixtures" / "kelma-fsrs7-policy-v4-vectors.json"
+V4_SHA256 = "4fd6c225290138f2482b9ad9b128d753bbddec0b378338b9ca15413d71c70240"
 
 
 class Fsrs7FixtureTest(unittest.TestCase):
@@ -88,8 +91,11 @@ class Fsrs7FixtureTest(unittest.TestCase):
                 self.assertEqual(expected["state"], card.state, name)
                 self.assertEqual(expected["dueAtMillis"], card.due_at_ms, name)
 
-    def replay_policy_vectors(self, path: Path, sha256: str, version: int) -> tuple[int, int]:
-        """Replays every case under the file's policy: (pre-switch answers made one-day reviews, answers in a step)."""
+    def replay_policy_vectors(self, path: Path, sha256: str, version: int) -> tuple[int, int, int]:
+        """Replays every case under the file's policy.
+
+        Returns (pre-switch answers made one-day reviews, answers in a step, answers whose due date was spread).
+        """
         raw = path.read_bytes()
         self.assertEqual(sha256, hashlib.sha256(raw).hexdigest())
         vectors = json.loads(raw)
@@ -97,10 +103,10 @@ class Fsrs7FixtureTest(unittest.TestCase):
         self.assertEqual(SHA256, vectors["basedOn"]["sha256"])
         self.assertGreaterEqual(len(vectors["cases"]), 500)
         configs = {config["id"]: config for config in vectors["configurations"]}
-        converted = stepped = 0
+        converted = stepped = spread = 0
         for case in vectors["cases"]:
             config = configs[case["configurationId"]]
-            scheduler = fsrs7.Scheduler(fsrs7.Config(
+            plain = fsrs7.Config(
                 parameters=tuple(config["parameters"]),
                 desired_retention=config["desiredRetention"],
                 learning_steps_seconds=tuple(config["learningStepsSeconds"]),
@@ -108,11 +114,15 @@ class Fsrs7FixtureTest(unittest.TestCase):
                 maximum_interval=config["maximumInterval"],
                 switched_at_ms=case.get("switchedAtMillis"),
                 policy_version=version,
-            ))
+            )
+            scheduler = fsrs7.Scheduler(replace(plain, fuzz_since_ms=case.get("fuzzSinceMillis")))
+            unspread = fsrs7.Scheduler(plain)
             card = None
             for index, (review, expected) in enumerate(zip(case["reviews"], case["expected"])):
                 name = f"{case['name']}#{index}"
-                card = scheduler.review(card, fsrs7.RATINGS[review["rating"]], review["reviewedAtMillis"])
+                rating, at = fsrs7.RATINGS[review["rating"]], review["reviewedAtMillis"]
+                spread += unspread.review(card, rating, at).due_at_ms != scheduler.review(card, rating, at).due_at_ms
+                card = scheduler.review(card, rating, at)
                 self.memory(card.memory, expected["memory"], name)
                 self.assertEqual((expected["state"], expected["dueAtMillis"]), (card.state, card.due_at_ms), name)
                 if version >= 3:
@@ -121,15 +131,28 @@ class Fsrs7FixtureTest(unittest.TestCase):
                 if expected.get("beforeSwitch"):
                     self.assertEqual(fsrs7.REVIEW, card.state, name)
                     converted += card.due_at_ms - review["reviewedAtMillis"] == fsrs7.DAY_MS
-        return converted, stepped
+        return converted, stepped, spread
 
     def test_policy_v2_matches_the_shared_switch_vectors(self) -> None:
-        converted, _ = self.replay_policy_vectors(V2_FIXTURE, V2_SHA256, 2)
+        converted, _, _ = self.replay_policy_vectors(V2_FIXTURE, V2_SHA256, 2)
         self.assertGreater(converted, 0)
 
     def test_policy_v3_matches_the_shared_learning_step_vectors(self) -> None:
-        _, stepped = self.replay_policy_vectors(V3_FIXTURE, V3_SHA256, fsrs7.POLICY_VERSION)
+        _, stepped, _ = self.replay_policy_vectors(V3_FIXTURE, V3_SHA256, 3)
         self.assertGreater(stepped, 0)
+
+    def test_policy_v4_matches_the_shared_spread_vectors(self) -> None:
+        _, stepped, spread = self.replay_policy_vectors(V4_FIXTURE, V4_SHA256, fsrs7.POLICY_VERSION)
+        self.assertGreater(stepped, 0)
+        self.assertGreater(spread, 0, "some answers are spread")
+
+    def test_fuzzed_days_keeps_short_intervals_and_stays_in_range(self) -> None:
+        self.assertEqual([1, 2], [fsrs7.fuzzed_days(days, 36_500, 123) for days in (1, 2)])
+        self.assertLessEqual(fsrs7.fuzzed_days(400, 365, 7), 365, "never past the maximum interval")
+        for days in (3, 7, 20, 100, 36_500):
+            for seed in range(0, 2_000_000_000_000, 97_000_000_000):
+                fuzzed = fsrs7.fuzzed_days(days, 36_500, seed)
+                self.assertLessEqual(abs(fuzzed - days), 2 + days // 20, (days, seed))
 
     def test_policy_v3_starts_cards_without_a_step_and_graduates_shortened_steps(self) -> None:
         scheduler = fsrs7.Scheduler()
