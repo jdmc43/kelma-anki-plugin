@@ -5,7 +5,8 @@ studied. A card waits while one of its prerequisites hasn't been answered
 correctly on its latest review, or waits itself. Suspended or missing
 prerequisites are ignored, links inside a cycle are ignored, and a deck with
 prerequisites switched off never holds its cards back (the dependent card's
-deck decides).
+deck decides). A link made only until B is learned (a learning path's) counts
+while B has never been answered.
 
 The same rule runs in KelmaSync (internal/frontier), Kelma Review
 (ReviewFrontier.kt), the web and Immersion (review-core/frontier.js); each
@@ -28,18 +29,23 @@ class FrontierCard:
     deck_on: bool = True
 
 
-def waiting(links: Iterable[tuple[Key, Key]], cards: dict[Key, FrontierCard]) -> dict[Key, list[tuple[Key, str]]]:
+def waiting(
+    links: Iterable[tuple[Key, Key] | tuple[Key, Key, bool]], cards: dict[Key, FrontierCard]
+) -> dict[Key, list[tuple[Key, str]]]:
     """Every waiting card with its blockers (sorted by note, then ord) and why:
     'waiting' (it waits itself), 'new' or 'again'. Cards missing from `cards`
-    no longer exist."""
+    no longer exist. A link is (prerequisite, dependent) or, with whether it
+    counts only until the dependent is learned, (prerequisite, dependent, True);
+    both kinds between two cards: the plain one counts."""
     links = list(links)
     if not links:
         return {}
-    successors: dict[Key, set[Key]] = {}
+    successors: dict[Key, dict[Key, bool]] = {}
     nodes: set[Key] = set()
-    for prerequisite, dependent in links:
+    for prerequisite, dependent, *kind in links:
         nodes.update((prerequisite, dependent))
-        successors.setdefault(prerequisite, set()).add(dependent)
+        between = successors.setdefault(prerequisite, {})
+        between[dependent] = bool(kind and kind[0]) and between.get(dependent, True)
     ordered = sorted(nodes)
     index = {key: position for position, key in enumerate(ordered)}
     following = [sorted(index[key] for key in successors.get(node, ())) for node in ordered]
@@ -62,6 +68,8 @@ def waiting(links: Iterable[tuple[Key, Key]], cards: dict[Key, FrontierCard]) ->
             for prerequisite in prerequisites[current]:
                 blocker = cards.get(ordered[prerequisite])
                 if blocker is None or blocker.suspended:
+                    continue
+                if card.answer != NONE and successors[ordered[prerequisite]][ordered[current]]:
                     continue
                 if waits[prerequisite]:
                     blockers.append((ordered[prerequisite], "waiting"))

@@ -39,8 +39,10 @@ def links_from_manifest(manifest: dict[str, Any]) -> list[list[Any]] | None:
         if not isinstance(row, dict) or row.get("linked") is not True:
             continue
         try:
-            links.append([str(row["prerequisite_note_guid"]), int(row["prerequisite_ord"]),
-                          str(row["dependent_note_guid"]), int(row["dependent_ord"])])
+            link = [str(row["prerequisite_note_guid"]), int(row["prerequisite_ord"]),
+                    str(row["dependent_note_guid"]), int(row["dependent_ord"])]
+            # A fifth item: the link counts only until the dependent is learned (card_links_v2).
+            links.append([*link, True] if row.get("until_learned") is True else link)
         except (KeyError, TypeError, ValueError):
             continue
     return sorted(links)
@@ -85,10 +87,10 @@ def _chunks(values: list, size: int = _CHUNK) -> Iterable[list]:
 
 def waiting_card_ids(col, links: list[list[Any]]) -> set[int]:
     """The Anki cards that wait for their prerequisites."""
-    pairs = [((p_guid, p_ord), (d_guid, d_ord)) for p_guid, p_ord, d_guid, d_ord in links]
+    pairs = [((p_guid, p_ord), (d_guid, d_ord), kind == [True]) for p_guid, p_ord, d_guid, d_ord, *kind in links]
     if not pairs:
         return set()
-    guids = sorted({key[0] for pair in pairs for key in pair})
+    guids = sorted({key[0] for pair in pairs for key in pair[:2]})
     rows = []
     for chunk in _chunks(guids):
         marks = ",".join("?" * len(chunk))
@@ -96,7 +98,7 @@ def waiting_card_ids(col, links: list[list[Any]]) -> set[int]:
             f"SELECT c.id, n.guid, c.ord, c.type, c.queue, c.did, c.odid FROM cards c "
             f"JOIN notes n ON n.id = c.nid WHERE n.guid IN ({marks})", *chunk,
         )
-    endpoints = {key for pair in pairs for key in pair}
+    endpoints = {key for pair in pairs for key in pair[:2]}
     rows = [row for row in rows if (str(row[1]), int(row[2])) in endpoints]
     last_ease: dict[int, int] = {}
     for chunk in _chunks([int(row[0]) for row in rows]):

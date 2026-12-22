@@ -32,7 +32,7 @@ class SharedFixtureTest(unittest.TestCase):
                 )
                 for card in case["cards"]
             }
-            links = [(_key(a), _key(b)) for a, b in case["links"]]
+            links = [(_key(a), _key(b), kind == ["until_learned"]) for a, b, *kind in case["links"]]
             actual = {
                 f"{guid}:{ord_}": [{"card": f"{b[0]}:{b[1]}", "reason": reason} for b, reason in blockers]
                 for (guid, ord_), blockers in frontier.waiting(links, cards).items()
