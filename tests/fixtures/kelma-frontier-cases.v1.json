@@ -3,9 +3,9 @@
   "version": 1,
   "about": [
     "Shared fixture for card prerequisites (DESIGN-frontier.md section 1). Byte-identical copies live in kelma_sync_2, kelma-review, anki_ai_frontend, kelma-immersion and kelma-anki-plugin; each tests its frontier function against every case.",
-    "A card is 'note:ord' (split at the last colon). A link [P, C] says card P is a prerequisite of card C.",
+    "A card is 'note:ord' (split at the last colon). A link [P, C] says card P is a prerequisite of card C; [P, C, \"until_learned\"] says so only until C is learned.",
     "Card fields: answer = none (never answered, or reset since) | again | pass (Hard, Good or Easy), default none; suspended, default false; deck_on = the card's deck has prerequisites switched on, default true. A card named in a link but missing from cards no longer exists.",
-    "Rule: ignored(P) = P missing or suspended. ok(P) = ignored(P) or (not waiting(P) and answer(P) = pass). waiting(C) = C exists, is not suspended, deck_on(C), and some link P -> C has not ok(P). Links inside a cycle (a strongly connected component, self links included) are ignored.",
+    "Rule: ignored(P) = P missing or suspended. ok(P) = ignored(P) or (not waiting(P) and answer(P) = pass). waiting(C) = C exists, is not suspended, deck_on(C), and some link P -> C has not ok(P). A link until learned counts only while answer(C) = none; with a plain link between the same cards, the plain one counts. Links inside a cycle (a strongly connected component, self links included) are ignored.",
     "Expected: every waiting card with its blockers (the prerequisites that are not ok), sorted by note then ord. A blocker's reason: waiting (it waits itself; this wins), new (answer none) or again. Cards not listed are not waiting."
   ],
   "cases": [
@@ -205,6 +205,47 @@
       "links": [["x:y:0", "x:y:1"]],
       "waiting": {
         "x:y:1": [{"card": "x:y:0", "reason": "new"}]
+      }
+    },
+    {
+      "name": "until learned: a new card waits for its new prerequisite",
+      "cards": [{"card": "word:0"}, {"card": "sentence:0"}],
+      "links": [["word:0", "sentence:0", "until_learned"]],
+      "waiting": {
+        "sentence:0": [{"card": "word:0", "reason": "new"}]
+      }
+    },
+    {
+      "name": "until learned: forgetting the prerequisite leaves a card already answered alone",
+      "cards": [{"card": "word:0", "answer": "again"}, {"card": "sentence:0", "answer": "pass"}, {"card": "other:0", "answer": "again"}, {"card": "new:0"}],
+      "links": [["word:0", "sentence:0", "until_learned"], ["word:0", "other:0", "until_learned"], ["word:0", "new:0", "until_learned"]],
+      "waiting": {
+        "new:0": [{"card": "word:0", "reason": "again"}]
+      }
+    },
+    {
+      "name": "until learned: a chain unlocks one step at a time",
+      "cards": [{"card": "grammar:0"}, {"card": "word:0"}, {"card": "sentence:0"}],
+      "links": [["grammar:0", "word:0", "until_learned"], ["word:0", "sentence:0", "until_learned"]],
+      "waiting": {
+        "sentence:0": [{"card": "word:0", "reason": "waiting"}],
+        "word:0": [{"card": "grammar:0", "reason": "new"}]
+      }
+    },
+    {
+      "name": "until learned: only the links still holding are named",
+      "cards": [{"card": "a:0", "answer": "again"}, {"card": "b:0", "answer": "again"}, {"card": "c:0", "answer": "pass"}],
+      "links": [["a:0", "c:0", "until_learned"], ["b:0", "c:0"]],
+      "waiting": {
+        "c:0": [{"card": "b:0", "reason": "again"}]
+      }
+    },
+    {
+      "name": "both kinds between two cards: the plain one counts",
+      "cards": [{"card": "a:0", "answer": "again"}, {"card": "b:0", "answer": "pass"}],
+      "links": [["a:0", "b:0", "until_learned"], ["a:0", "b:0"]],
+      "waiting": {
+        "b:0": [{"card": "a:0", "reason": "again"}]
       }
     }
   ]
